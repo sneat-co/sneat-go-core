@@ -2,7 +2,7 @@
 package coretypes
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/url"
 	"reflect"
 	"strings"

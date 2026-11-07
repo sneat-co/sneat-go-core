@@ -2,7 +2,7 @@ package apicore
 
 import (
 	"bytes"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -24,7 +24,10 @@ func (v invalidAuthProviderRequest) Validate() error {
 	return dbmodels.PersonEmail{Type: "personal", Address: "a@example.com", AuthProvider: v.AuthProvider}.Validate()
 }
 
-type errRequest struct{ err error }
+type errRequest struct {
+	err          error
+	AuthProvider string `json:"authProvider,omitempty"`
+}
 
 func (v *errRequest) Validate() error { return v.err }
 
@@ -36,8 +39,8 @@ func TestDecodeRequestBody_ValidationFailureIs400(t *testing.T) {
 		req  facade.Request
 	}{
 		{"bad_record_field_value_authProvider", &invalidAuthProviderRequest{}},
-		{"bad_request_field_value", &errRequest{validation.NewErrBadRequestFieldValue("f", "bad")}},
-		{"plain_error", &errRequest{errors.New("plain")}},
+		{"bad_request_field_value", &errRequest{err: validation.NewErrBadRequestFieldValue("f", "bad")}},
+		{"plain_error", &errRequest{err: errors.New("plain")}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

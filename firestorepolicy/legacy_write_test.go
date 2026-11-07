@@ -2,7 +2,8 @@ package firestorepolicy
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"github.com/dal-go/dalgo/access"
 	"github.com/dal-go/dalgo/adapters/dalgo2memory"
@@ -14,7 +15,7 @@ import (
 )
 
 func TestLegacyWritableRootsRequiredAndObservationPreserved(t *testing.T) {
-	var object map[string]json.RawMessage
+	var object map[string]jsontext.Value
 	if err := json.Unmarshal(rootRegistryJSON, &object); err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +23,7 @@ func TestLegacyWritableRootsRequiredAndObservationPreserved(t *testing.T) {
 		if missing {
 			delete(object, "legacyWritableRoots")
 		} else {
-			object["legacyWritableRoots"] = json.RawMessage("null")
+			object["legacyWritableRoots"] = jsontext.Value("null")
 		}
 		data, _ := json.Marshal(object)
 		if _, err := LoadRootRegistry(data); err == nil {

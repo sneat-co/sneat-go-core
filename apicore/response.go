@@ -2,7 +2,7 @@ package apicore
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"github.com/sneat-co/sneat-go-core/facade"
@@ -87,7 +87,7 @@ func ReturnJSON(ctx context.Context, w http.ResponseWriter, r *http.Request, suc
 		panic("ReturnJSON: response is nil but successStatusCode is http.StatusOK=200, expected to be http.StatusNoContent=204")
 	}
 	w.Header().Add("Content-Type", "application/json")
-	if err = json.NewEncoder(w).Encode(response); err != nil {
+	if err = json.MarshalWrite(w, response); err != nil {
 		err = fmt.Errorf("failed to encode response to JSON: %w", err)
 		monitoring.CaptureError(ctx, err)
 		w.WriteHeader(500) // Ask StackOverflow: Does it make sense?

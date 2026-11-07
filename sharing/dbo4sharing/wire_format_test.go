@@ -1,7 +1,7 @@
 package dbo4sharing
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"reflect"
 	"strings"
 	"testing"

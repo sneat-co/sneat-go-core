@@ -3,7 +3,7 @@ package apicore
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"github.com/sneat-co/sneat-go-core/apicore/verify"
@@ -156,7 +156,7 @@ func DecodeRequestBody(w http.ResponseWriter, r *http.Request, request facade.Re
 			logus.Debugf(ctx, "REQUEST BODY:\n%s", string(body))
 			reader = bytes.NewReader(body)
 		}
-		if err = json.NewDecoder(reader).Decode(request); err != nil {
+		if err = json.UnmarshalRead(reader, request); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = fmt.Fprintf(w, "Failed to decode request body as JSON: %v", err)
 			return err

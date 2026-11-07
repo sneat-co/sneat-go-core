@@ -3,7 +3,8 @@ package scheduledwork
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"slices"
 
@@ -23,8 +24,8 @@ var validatePreparedWork = (*Work).Validate
 
 // objectFields prevents case-folded aliases and unknown future metadata from
 // changing meaning through the shared JSON-backed typed record converter.
-func objectFields(data []byte, nullable []string, allowed ...string) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
+func objectFields(data []byte, nullable []string, allowed ...string) (map[string]jsontext.Value, error) {
+	var fields map[string]jsontext.Value
 	if json.Unmarshal(data, &fields) != nil || fields == nil {
 		return nil, ErrInvalid
 	}
