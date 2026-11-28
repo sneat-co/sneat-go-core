@@ -7,7 +7,6 @@ import (
 	"github.com/dal-go/dalgo/dal"
 	"github.com/sneat-co/sneat-go-core/slugs"
 	"github.com/sneat-co/sneat-go-core/sneatcoretesting"
-	"github.com/sneat-co/sneat-go-core/sneatmemdb"
 )
 
 // TestClaim_ConcurrentClaimsYieldOneWinner verifies
@@ -82,7 +81,7 @@ func TestClaim_ConcurrentClaimsYieldOneWinner(t *testing.T) {
 		case o.err == nil:
 			successes++
 			winner = o.targetID
-		case slugs.IsSlugTaken(o.err) || sneatmemdb.IsTransactionConflict(o.err):
+		case slugs.IsSlugTaken(o.err) || sneatcoretesting.IsTransactionConflict(o.err):
 			conflicts++
 		default:
 			t.Errorf("unexpected error for %s: %v", o.targetID, o.err)

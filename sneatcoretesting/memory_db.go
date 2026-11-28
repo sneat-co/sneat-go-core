@@ -6,9 +6,38 @@ import (
 	"context"
 	"testing"
 
+	"github.com/dal-go/dalgo/branching"
 	"github.com/dal-go/dalgo/dal"
 	"github.com/sneat-co/sneat-go-core/facade"
 	"github.com/sneat-co/sneat-go-core/sneatmemdb"
+)
+
+// Option configures an in-memory Sneat database created by NewInMemoryTestDB.
+type Option = sneatmemdb.Option
+
+// Profile selects the backend semantics emulated by an in-memory database.
+type Profile = sneatmemdb.Profile
+
+// CollectionDef describes a collection registered in an in-memory database
+// schema via WithCollection and passed to WithSchema.
+type CollectionDef = sneatmemdb.CollectionDef
+
+// CollectionOption configures a single collection definition created by
+// WithCollection.
+type CollectionOption = sneatmemdb.CollectionOption
+
+var (
+	// ErrReadAfterWriteInTransaction is returned when a transaction attempts a
+	// read after staging a write, matching Firestore's transaction ordering.
+	ErrReadAfterWriteInTransaction = sneatmemdb.ErrReadAfterWriteInTransaction
+
+	// ErrTransactionConflict is returned when an optimistic read-write
+	// transaction conflicts with a concurrent commit.
+	ErrTransactionConflict = sneatmemdb.ErrTransactionConflict
+
+	// ErrNestedTransaction is returned when a transaction starts another
+	// transaction using its own transaction context.
+	ErrNestedTransaction = sneatmemdb.ErrNestedTransaction
 )
 
 // NewInMemoryTestDB creates an in-memory database configured for Sneat's
@@ -26,7 +55,7 @@ import (
 // a profile ad hoc — that keeps the "our production backend is Firestore"
 // decision made once, in sneatmemdb, rather than repeated (and potentially
 // gotten wrong) at every call site in every repo.
-func NewInMemoryTestDB(options ...sneatmemdb.Option) dal.DB {
+func NewInMemoryTestDB(options ...Option) dal.DB {
 	return sneatmemdb.New(options...)
 }
 
@@ -40,15 +69,38 @@ func NewInMemoryTestDB(options ...sneatmemdb.Option) dal.DB {
 //
 // NewInMemoryTestDB and SetupMemoryDB already apply this profile via
 // sneatmemdb.New.
-func SneatProfile() sneatmemdb.Profile {
+func SneatProfile() Profile {
 	return sneatmemdb.SneatProfile()
 }
 
 // WithSneatProfile is SneatProfile as an Option, delegating to
 // sneatmemdb.WithSneatProfile: it resets a database built with another profile
 // to Sneat's backend bundle (options apply after the profile, last-wins).
-func WithSneatProfile() sneatmemdb.Option {
+func WithSneatProfile() Option {
 	return sneatmemdb.WithSneatProfile()
+}
+
+// WithSchema configures collection schema enforcement and registered
+// collection definitions on an in-memory Sneat test database.
+func WithSchema(allowUndefinedCollections bool, collections ...CollectionDef) Option {
+	return sneatmemdb.WithSchema(allowUndefinedCollections, collections...)
+}
+
+// WithCollection defines a typed collection for use with WithSchema.
+func WithCollection[T any](name string, newRecord func() *T, opts ...CollectionOption) CollectionDef {
+	return sneatmemdb.WithCollection[T](name, newRecord, opts...)
+}
+
+// NewBranchingProvider returns the branching provider for serialized in-memory
+// Sneat databases.
+func NewBranchingProvider() branching.Provider {
+	return sneatmemdb.NewBranchingProvider()
+}
+
+// IsTransactionConflict reports whether err represents an optimistic
+// transaction conflict.
+func IsTransactionConflict(err error) bool {
+	return sneatmemdb.IsTransactionConflict(err)
 }
 
 // NewMemoryDB creates a strict in-memory database for Sneat tests.
@@ -64,7 +116,7 @@ func NewMemoryDB() dal.DB {
 // for tests that must reject accesses to undeclared collections. It retains the
 // Firestore-compatible transaction ordering enforced by NewMemoryDB.
 func NewStrictSchemaMemoryDB() dal.DB {
-	return NewInMemoryTestDB(sneatmemdb.WithSchema(false))
+	return NewInMemoryTestDB(WithSchema(false))
 }
 
 // ContextWithMemoryDB returns a child context with a new strict in-memory

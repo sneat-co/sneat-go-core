@@ -10,6 +10,7 @@ import (
 	"github.com/dal-go/dalgo/adapters/dalgo2memory"
 	"github.com/dal-go/dalgo/dal"
 	"github.com/dal-go/record"
+	"github.com/sneat-co/sneat-go-core/sneatcoretesting"
 	"github.com/sneat-co/sneat-go-core/sneatmemdb"
 )
 
@@ -90,26 +91,28 @@ func TestWithSchemaAndWithCollection(t *testing.T) {
 	}
 }
 
-// SneatProfile and WithSneatProfile are Firestore's bundle, not just any
-// profile that orders reads before writes: a read-write transaction whose
-// read is overtaken by another transaction's commit retries (optimistic
-// concurrency), where a single-writer database would make the other wait.
-// WithSneatProfile also resets a database built with another profile.
+// SneatProfile and WithSneatProfile (both in sneatmemdb and re-exported by
+// sneatcoretesting) must apply Firestore's full bundle — optimistic concurrency
+// with conflict retry, strict read-before-write transaction ordering, and
+// microsecond timestamp precision — and WithSneatProfile must reset all three
+// properties on a database started from a different base profile.
 func TestSneatProfileAndWithSneatProfile_IsFirestore(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	base := ctx
-	key := record.NewKeyWithID("c", "a")
+
 	// attempts runs a transaction that reads key while another transaction
-	// writes it, and returns how often the first one ran.
+	// writes it, and returns how many times the first transaction ran.
 	attempts := func(t *testing.T, db dal.DB) int {
 		t.Helper()
+		key := record.NewKeyWithID("c", "a")
 		if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
 			return tx.Set(ctx, record.NewRecordWithData(key, map[string]any{"v": 0}))
 		}); err != nil {
 			t.Fatal(err)
 		}
 		runs := 0
+		var pendingDone chan error
 		err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
 			runs++
 			read := map[string]any{}
@@ -130,27 +133,130 @@ func TestSneatProfileAndWithSneatProfile_IsFirestore(t *testing.T) {
 						return err
 					}
 				case <-time.After(300 * time.Millisecond): // it waits for us: one writer
+					pendingDone = done
 				}
 			}
 			return tx.Set(ctx, record.NewRecordWithData(key, map[string]any{"v": 1}))
 		})
+		if pendingDone != nil {
+			if bgErr := <-pendingDone; bgErr != nil {
+				t.Fatalf("background transaction failed: %v", bgErr)
+			}
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		return runs
 	}
-	if got := attempts(t, dalgo2memory.New(dalgo2memory.SingleWriterProfile())); got != 1 {
-		t.Fatalf("control: a single-writer transaction ran %d times, want 1", got)
-	}
-	for name, db := range map[string]dal.DB{
-		"SneatProfile":     dalgo2memory.New(sneatmemdb.SneatProfile()),
-		"WithSneatProfile": dalgo2memory.New(dalgo2memory.SingleWriterProfile(), sneatmemdb.WithSneatProfile()),
-		"New":              sneatmemdb.New(),
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := attempts(t, db); got != 2 {
-				t.Errorf("an overtaken read-write transaction ran %d times, want 2 (Firestore retries it)", got)
+
+	readAfterWrite := func(db dal.DB) error {
+		key := record.NewKeyWithID("records", "read-after-write")
+		return db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			if err := tx.Set(ctx, record.NewRecordWithData(key, new(struct{}))); err != nil {
+				return err
 			}
+			return tx.Get(ctx, record.NewRecordWithData(key, new(struct{})))
+		})
+	}
+
+	roundTripTime := func(t *testing.T, db dal.DB, in time.Time) time.Time {
+		t.Helper()
+		type stamped struct {
+			At time.Time
+		}
+		key := record.NewKeyWithID("timestamps", "precision")
+		if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.Set(ctx, record.NewRecordWithData(key, &stamped{At: in}))
+		}); err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+		var got stamped
+		if err := db.Get(ctx, record.NewRecordWithData(key, &got)); err != nil {
+			t.Fatalf("Get failed: %v", err)
+		}
+		return got.At
+	}
+
+	subMicroTime := time.Date(2026, 11, 28, 9, 30, 45, 123456789, time.UTC)
+	truncatedTime := subMicroTime.Truncate(time.Microsecond)
+
+	// Control: prove the non-Firestore base profile differs on all three
+	// properties (single-writer concurrency, interleaved read-after-write
+	// allowed, and nanosecond timestamp precision preserved) so the
+	// WithSneatProfile reset checks below cannot pass vacuously.
+	t.Run("control/non-Firestore base", func(t *testing.T) {
+		db := dalgo2memory.New(
+			dalgo2memory.SingleWriterProfile(),
+			dalgo2memory.WithInterleavedReadsAndWritesInTransaction(),
+		)
+		if got := attempts(t, db); got != 1 {
+			t.Fatalf("control: a single-writer transaction ran %d times, want 1", got)
+		}
+		if err := readAfterWrite(db); err != nil {
+			t.Fatalf("control: interleaved read-after-write error = %v, want nil", err)
+		}
+		if got := roundTripTime(t, db, subMicroTime); !got.Equal(subMicroTime) {
+			t.Fatalf("control: stored time = %v, want full precision %v", got, subMicroTime)
+		}
+	})
+
+	assertFirestoreSemantics := func(t *testing.T, db dal.DB) {
+		t.Helper()
+		if got := attempts(t, db); got != 2 {
+			t.Errorf("an overtaken read-write transaction ran %d times, want 2 (Firestore retries it)", got)
+		}
+		if err := readAfterWrite(db); !errors.Is(err, sneatmemdb.ErrReadAfterWriteInTransaction) {
+			t.Errorf("read-after-write error = %v, want %v", err, sneatmemdb.ErrReadAfterWriteInTransaction)
+		}
+		gotTime := roundTripTime(t, db, subMicroTime)
+		if !gotTime.Equal(truncatedTime) {
+			t.Errorf("stored time = %v, want microsecond-truncated %v", gotTime, truncatedTime)
+		}
+		if gotTime.Equal(subMicroTime) {
+			t.Errorf("stored time preserved nanoseconds (%v), expected microsecond truncation", gotTime)
+		}
+	}
+
+	cases := []struct {
+		name string
+		db   dal.DB
+	}{
+		{
+			name: "sneatmemdb.SneatProfile",
+			db:   dalgo2memory.New(sneatmemdb.SneatProfile()),
+		},
+		{
+			name: "sneatmemdb.WithSneatProfile resets non-Firestore base",
+			db: dalgo2memory.New(
+				dalgo2memory.SingleWriterProfile(),
+				dalgo2memory.WithInterleavedReadsAndWritesInTransaction(),
+				sneatmemdb.WithSneatProfile(),
+			),
+		},
+		{
+			name: "sneatmemdb.New",
+			db:   sneatmemdb.New(),
+		},
+		{
+			name: "sneatcoretesting.SneatProfile",
+			db:   dalgo2memory.New(sneatcoretesting.SneatProfile()),
+		},
+		{
+			name: "sneatcoretesting.WithSneatProfile resets non-Firestore base",
+			db: dalgo2memory.New(
+				dalgo2memory.SingleWriterProfile(),
+				dalgo2memory.WithInterleavedReadsAndWritesInTransaction(),
+				sneatcoretesting.WithSneatProfile(),
+			),
+		},
+		{
+			name: "sneatcoretesting.NewInMemoryTestDB",
+			db:   sneatcoretesting.NewInMemoryTestDB(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertFirestoreSemantics(t, tc.db)
 		})
 	}
 }
@@ -188,6 +294,15 @@ func TestErrorVarsAndIsTransactionConflict(t *testing.T) {
 	}
 	if sneatmemdb.ErrNestedTransaction != dalgo2memory.ErrNestedTransaction {
 		t.Fatal("ErrNestedTransaction does not match dalgo2memory.ErrNestedTransaction")
+	}
+	if sneatcoretesting.ErrReadAfterWriteInTransaction != sneatmemdb.ErrReadAfterWriteInTransaction {
+		t.Fatal("sneatcoretesting.ErrReadAfterWriteInTransaction does not match sneatmemdb.ErrReadAfterWriteInTransaction")
+	}
+	if sneatcoretesting.ErrTransactionConflict != sneatmemdb.ErrTransactionConflict {
+		t.Fatal("sneatcoretesting.ErrTransactionConflict does not match sneatmemdb.ErrTransactionConflict")
+	}
+	if sneatcoretesting.ErrNestedTransaction != sneatmemdb.ErrNestedTransaction {
+		t.Fatal("sneatcoretesting.ErrNestedTransaction does not match sneatmemdb.ErrNestedTransaction")
 	}
 	if !sneatmemdb.IsTransactionConflict(sneatmemdb.ErrTransactionConflict) {
 		t.Fatal("IsTransactionConflict(ErrTransactionConflict) = false, want true")
