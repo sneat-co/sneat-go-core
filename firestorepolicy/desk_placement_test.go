@@ -7,9 +7,9 @@ import (
 	"testing"
 
 	"github.com/dal-go/dalgo/access"
-	"github.com/dal-go/dalgo/adapters/dalgo2memory"
 	"github.com/dal-go/dalgo/dal"
 	"github.com/dal-go/record"
+	"github.com/sneat-co/sneat-go-core/sneatmemdb"
 )
 
 // Sneat Dev Desk (github.com/sneat-dev/desk/backend) keeps its device grants
@@ -17,7 +17,7 @@ import (
 // events under spaces/{space}/ext/desk. Its former top-level collection
 // names stay unapproved.
 func TestDeskExtensionPlacement(t *testing.T) {
-	raw := dalgo2memory.New(dalgo2memory.FirestoreProfile())
+	raw := sneatmemdb.New()
 	db, err := ProtectRootCollections(raw)
 	if err != nil {
 		t.Fatal(err)
