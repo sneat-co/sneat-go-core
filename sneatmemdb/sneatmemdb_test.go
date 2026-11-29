@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dal-go/dalgo/adapters/dalgo2memory"
+	"github.com/dal-go/dalgo/branching"
 	"github.com/dal-go/dalgo/dal"
 	"github.com/dal-go/record"
 	"github.com/sneat-co/sneat-go-core/sneatcoretesting"
@@ -259,6 +260,27 @@ func TestSneatProfileAndWithSneatProfile_IsFirestore(t *testing.T) {
 			assertFirestoreSemantics(t, tc.db)
 		})
 	}
+	// A branch of a checkpoint must keep the same Firestore semantics:
+	// tests that branch a seeded database get optimistic retries, not a
+	// whole-database lock (dal-go/dalgo#251).
+	branchOf := func(t *testing.T, provider branching.Provider, db dal.DB) dal.DB {
+		t.Helper()
+		checkpoint, err := provider.Capture(ctx, db)
+		if err != nil {
+			t.Fatalf("Capture failed: %v", err)
+		}
+		branch, err := checkpoint.Branch(ctx)
+		if err != nil {
+			t.Fatalf("Branch failed: %v", err)
+		}
+		return branch.DB()
+	}
+	t.Run("branch of sneatmemdb.New", func(t *testing.T) {
+		assertFirestoreSemantics(t, branchOf(t, sneatmemdb.NewBranchingProvider(), sneatmemdb.New()))
+	})
+	t.Run("branch of sneatcoretesting.NewInMemoryTestDB", func(t *testing.T) {
+		assertFirestoreSemantics(t, branchOf(t, sneatcoretesting.NewBranchingProvider(), sneatcoretesting.NewInMemoryTestDB()))
+	})
 }
 
 func TestNewBranchingProvider_Capture(t *testing.T) {
@@ -281,6 +303,33 @@ func TestNewBranchingProvider_Capture(t *testing.T) {
 	}
 	if checkpoint == nil {
 		t.Fatal("Capture returned nil checkpoint")
+	}
+	first, err := checkpoint.Branch(ctx)
+	if err != nil {
+		t.Fatalf("Branch failed: %v", err)
+	}
+	second, err := checkpoint.Branch(ctx)
+	if err != nil {
+		t.Fatalf("second Branch failed: %v", err)
+	}
+	var seeded map[string]any
+	if err := first.DB().Get(ctx, record.NewRecordWithData(key, &seeded)); err != nil {
+		t.Fatalf("seeded record missing on branch: %v", err)
+	}
+	if fmt.Sprint(seeded["v"]) != "1" {
+		t.Fatalf("seeded v = %v, want 1", seeded["v"])
+	}
+	if err := first.DB().RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(key, map[string]any{"v": 2}))
+	}); err != nil {
+		t.Fatalf("write on branch failed: %v", err)
+	}
+	var other map[string]any
+	if err := second.DB().Get(ctx, record.NewRecordWithData(key, &other)); err != nil {
+		t.Fatalf("Get on second branch failed: %v", err)
+	}
+	if fmt.Sprint(other["v"]) != "1" {
+		t.Fatalf("second branch sees v = %v, want 1: a write on one branch leaked into another", other["v"])
 	}
 }
 
