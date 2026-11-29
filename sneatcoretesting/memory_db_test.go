@@ -177,11 +177,11 @@ func TestNewInMemoryTestDB_TimePrecisionIsMicroseconds(t *testing.T) {
 // sneatmemdb_test.TestSneatProfileAndWithSneatProfile_IsFirestore.
 func TestSneatProfileAndWithSneatProfile_Reexports(t *testing.T) {
 	t.Parallel()
-	var profile sneatcoretesting.Profile = sneatcoretesting.SneatProfile()
+	profile := asProfile(sneatcoretesting.SneatProfile())
 	if profile == nil {
 		t.Fatal("SneatProfile() returned nil")
 	}
-	var opt sneatcoretesting.Option = sneatcoretesting.WithSneatProfile()
+	opt := asOption(sneatcoretesting.WithSneatProfile())
 	if opt == nil {
 		t.Fatal("WithSneatProfile() returned nil")
 	}
@@ -193,11 +193,11 @@ func TestWithSchemaAndWithCollection(t *testing.T) {
 		Name string
 	}
 	var colOpts []sneatcoretesting.CollectionOption
-	var colDef sneatcoretesting.CollectionDef = sneatcoretesting.WithCollection(
+	colDef := asCollectionDef(sneatcoretesting.WithCollection(
 		"items",
 		func() *item { return &item{} },
 		colOpts...,
-	)
+	))
 	db := sneatcoretesting.NewInMemoryTestDB(
 		sneatcoretesting.WithSchema(false, colDef),
 	)
@@ -278,3 +278,11 @@ func TestErrorVarsAndIsTransactionConflict(t *testing.T) {
 		t.Fatalf("nested transaction error = %v, want %v", err, sneatcoretesting.ErrNestedTransaction)
 	}
 }
+
+// The as* helpers pin the re-exported types at compile time: each call fails
+// to build if the value is not of the named sneatcoretesting type.
+func asProfile(p sneatcoretesting.Profile) sneatcoretesting.Profile { return p }
+
+func asOption(o sneatcoretesting.Option) sneatcoretesting.Option { return o }
+
+func asCollectionDef(d sneatcoretesting.CollectionDef) sneatcoretesting.CollectionDef { return d }
