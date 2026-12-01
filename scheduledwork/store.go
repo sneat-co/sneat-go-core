@@ -3,7 +3,8 @@ package scheduledwork
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"slices"
 
@@ -23,9 +24,9 @@ var validatePreparedWork = (*Work).Validate
 
 // objectFields prevents case-folded aliases and unknown future metadata from
 // changing meaning through the shared JSON-backed typed record converter.
-func objectFields(data []byte, nullable []string, allowed ...string) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil || fields == nil {
+func objectFields(data []byte, nullable []string, allowed ...string) (map[string]jsonv1.RawMessage, error) {
+	var fields map[string]jsonv1.RawMessage
+	if json.Unmarshal(data, &fields, jsonv1.DefaultOptionsV1()) != nil || fields == nil {
 		return nil, ErrInvalid
 	}
 	for key, value := range fields {
@@ -40,7 +41,7 @@ func objectFields(data []byte, nullable []string, allowed ...string) (map[string
 }
 
 func decodeWork(fields map[string]any) (*Work, error) {
-	encoded, err := json.Marshal(fields)
+	encoded, err := json.Marshal(fields, jsonv1.DefaultOptionsV1())
 	if err != nil {
 		return nil, err
 	}

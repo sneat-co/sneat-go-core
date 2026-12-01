@@ -6,7 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"time"
 
@@ -67,7 +68,7 @@ func (d *Dispatcher) readCycle(ctx context.Context, tx dal.Getter, state State) 
 	if err := tx.Get(ctx, record.NewRecordWithData(key, &fields)); err != nil {
 		return nil, nil, err
 	}
-	encoded, err := json.Marshal(fields)
+	encoded, err := json.Marshal(fields, jsonv1.DefaultOptionsV1())
 	if err != nil {
 		return nil, nil, err
 	}
