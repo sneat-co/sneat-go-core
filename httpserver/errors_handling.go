@@ -2,7 +2,8 @@ package httpserver
 
 import (
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -68,7 +69,7 @@ var HandleError = func(ctx context.Context, err error, from string, w http.Respo
 	}
 	responseBody.Error.Type, responseBody.Error.RootErrType = getErrorTypes(err)
 
-	content, _ := json.Marshal(responseBody)
+	content, _ := json.Marshal(responseBody, jsonv1.DefaultOptionsV1())
 	if _, err := w.Write(content); err != nil {
 		logus.Errorf(ctx, "HandleError: failed to write response body: %v", err)
 	}

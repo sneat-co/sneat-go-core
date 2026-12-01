@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"regexp"
@@ -45,13 +47,12 @@ var segmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
 // names and approved/legacy overlap fail closed.
 func LoadRootRegistry(data []byte) (RootRegistry, error) {
 	var r RootRegistry
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&r); err != nil {
+	decoder := jsontext.NewDecoder(bytes.NewReader(data))
+	if err := json.UnmarshalDecode(decoder, &r, jsonv1.DefaultOptionsV1(), json.RejectUnknownMembers(true)); err != nil {
 		return r, fmt.Errorf("root registry: %w", err)
 	}
 	var trailing any
-	if decoder.Decode(&trailing) != io.EOF {
+	if json.UnmarshalDecode(decoder, &trailing, jsonv1.DefaultOptionsV1()) != io.EOF {
 		return r, fmt.Errorf("root registry: trailing JSON")
 	}
 	if r.SchemaVersion != 2 || r.Project == "" || r.Database != "(default)" || len(r.ApprovedRoots) == 0 || len(r.Extensions) == 0 || r.LegacySourceSnapshot == "" || r.LegacyRemovalGate == "" {
@@ -107,7 +108,7 @@ func DefaultRootRegistry() (RootRegistry, string, error) {
 // remain in force; read operations pass through without adding an access grant.
 func (r RootRegistry) RootPolicy() (access.Policy, error) {
 	// Revalidate caller-supplied values through the same strict artifact codec.
-	data, _ := json.Marshal(r) // RootRegistry contains only JSON scalar/slice fields.
+	data, _ := json.Marshal(r, jsonv1.DefaultOptionsV1()) // RootRegistry contains only JSON scalar/slice fields.
 	r, err := LoadRootRegistry(data)
 	if err != nil {
 		return nil, err
