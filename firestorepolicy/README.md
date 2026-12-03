@@ -23,6 +23,12 @@ the global channel records at
 Channels are global by design (founder ruling, 2026-11-19: "not at space");
 the registry has no global-only mode, so its Space and user placement is
 allowed but unused. Its records are server-only in the Firebase rules.
+Onedollarspot (1dollar.spot) is registered with default placement, not
+space-only: a spot belongs to nobody, so its records are global under
+`ext/onedollarspot` (`spots/{key}` with `queue`, `allocations`, `ads`,
+`placements`, `stats/all`, `config`), and each advertiser's account is
+`users/{uid}/ext/onedollarspot` (owner-approved layout rev 2, 2026-12-03). Its Space placement is allowed but unused. Client reads are
+decided by the Firebase rules; clients never write.
 No root collection or legacy-write permission is added by registration.
 
 This is an additive schema-version-2 codec extension. New readers accept older
