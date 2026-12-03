@@ -26,9 +26,8 @@ allowed but unused. Its records are server-only in the Firebase rules.
 Onedollarspot (1dollar.spot) is registered with default placement, not
 space-only: a spot belongs to nobody, so its records are global under
 `ext/onedollarspot` (`spots/{key}` with `queue`, `allocations`, `ads`,
-`placements/{id}` with `viewers`, `stats`, `config`), and each advertiser's
-account is `users/{uid}/ext/onedollarspot` (owner-approved layout,
-2026-12-03). Its Space placement is allowed but unused. Client reads are
+`placements`, `stats/all`, `config`), and each advertiser's account is
+`users/{uid}/ext/onedollarspot` (owner-approved layout rev 2, 2026-12-03). Its Space placement is allowed but unused. Client reads are
 decided by the Firebase rules; clients never write.
 No root collection or legacy-write permission is added by registration.
 

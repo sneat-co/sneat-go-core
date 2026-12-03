@@ -12,9 +12,9 @@ import (
 
 // 1dollar.spot spots belong to nobody, so the module owns global records under
 // ext/onedollarspot (spots and their public queue, allocations, ads,
-// placements and their viewer marks, daily stats, config) plus the per-user
-// account at users/{uid}/ext/onedollarspot (owner-approved layout,
-// 2026-12-03). It must not be space-only.
+// placements, the stats/all cache, config) plus the per-user account at
+// users/{uid}/ext/onedollarspot (owner-approved layout rev 2, 2026-12-03).
+// It must not be space-only.
 func TestOnedollarspotExtensionPlacement(t *testing.T) {
 	r, _, err := DefaultRootRegistry()
 	if err != nil {
@@ -39,12 +39,11 @@ func TestOnedollarspotExtensionPlacement(t *testing.T) {
 		allowed bool
 	}{
 		{"spot", spot, true},
-		{"queue entry", record.NewKeyWithParentAndID(spot, "queue", "al_1"), true},
+		{"queue entry", record.NewKeyWithParentAndID(spot, "queue", "Rk2q"), true},
 		{"allocation", record.NewKeyWithParentAndID(global, "allocations", "al_1"), true},
 		{"ad", record.NewKeyWithParentAndID(global, "ads", "a_Zx91"), true},
 		{"placement", placement, true},
-		{"viewer mark", record.NewKeyWithParentAndID(placement, "viewers", "v_hash"), true},
-		{"daily stats", record.NewKeyWithParentAndID(global, "stats", "2026-12-20"), true},
+		{"stats cache", record.NewKeyWithParentAndID(global, "stats", "all"), true},
 		{"public config", record.NewKeyWithParentAndID(global, "config", "public"), true},
 		{"account", record.NewKeyWithParentAndID(record.NewKeyWithID("users", "u_123"), "ext", "onedollarspot"), true},
 		{"unknown extension", record.NewKeyWithParentAndID(record.NewKeyWithID("ext", "unknown-onedollarspot"), "spots", "coffee"), false},
