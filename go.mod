@@ -8,7 +8,7 @@ toolchain go1.27.4
 
 require (
 	github.com/crediterra/money v0.4.2
-	github.com/dal-go/dalgo v0.105.0
+	github.com/dal-go/dalgo v0.105.1
 	github.com/dal-go/record v0.1.6-0.20261201094123-a7001b3b931a
 	github.com/stretchr/testify v1.12.1
 	github.com/strongo/analytics v0.2.13
