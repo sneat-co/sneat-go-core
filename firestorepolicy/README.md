@@ -29,6 +29,13 @@ space-only: a spot belongs to nobody, so its records are global under
 `placements`, `stats/all`, `config`), and each advertiser's account is
 `users/{uid}/ext/onedollarspot` (owner-approved layout rev 2, 2026-12-03). Its Space placement is allowed but unused. Client reads are
 decided by the Firebase rules; clients never write.
+WorthyThoughts (`worthythoughts`) is registered with default placement, not
+space-only: keywords, thoughts, subscriptions, waitlist entries, and
+rate-limit buckets are global under `ext/worthythoughts`
+(`keywords/{slug}`, `keywords/{slug}/thoughts/{id}`,
+`subscriptions/{emailHash}`, `waitlist/{emailHash}`, `ratelimits/{bucket}`).
+Its Space and user placement are allowed but currently unused; all writes go
+through the `sneat-go` server API via `dalgo`.
 No root collection or legacy-write permission is added by registration.
 
 This is an additive schema-version-2 codec extension. New readers accept older
