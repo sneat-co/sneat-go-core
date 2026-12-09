@@ -36,6 +36,13 @@ rate-limit buckets are global under `ext/worthythoughts`
 `subscriptions/{emailHash}`, `waitlist/{emailHash}`, `ratelimits/{bucket}`).
 Its Space and user placement are allowed but currently unused; all writes go
 through the `sneat-go` server API via `dalgo`.
+Riposter (`riposter`) is registered with default placement, not space-only:
+it owns global records under `ext/riposter` (`items/{itemId}`,
+`dedupe/{dedupeKey}`, `events/{eventId}`) and optional Space-scoped records
+under `spaces/{space}/ext/riposter/{items,dedupe,events}/{id}`. Its user
+placement is allowed but currently unused; all writes go through Riposter
+server-only service accounts (`riposter-scout` / `riposter-bot`), and client
+writes remain denied by the Firebase rules.
 No root collection or legacy-write permission is added by registration.
 
 This is an additive schema-version-2 codec extension. New readers accept older
