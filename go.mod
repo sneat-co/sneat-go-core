@@ -11,12 +11,12 @@ require (
 	github.com/dal-go/dalgo v0.105.2
 	github.com/dal-go/record v0.1.6-0.20261201094123-a7001b3b931a
 	github.com/stretchr/testify v1.12.1
-	github.com/strongo/analytics v0.2.13
+	github.com/strongo/analytics v0.2.14
 	github.com/strongo/delaying v0.3.0
 	github.com/strongo/gotwilio v0.0.0-20160123000810-f024bbefe80f
 	github.com/strongo/logus v0.4.9
-	github.com/strongo/slice v0.3.16
-	github.com/strongo/strongoapp v0.31.75
+	github.com/strongo/slice v0.3.17
+	github.com/strongo/strongoapp v0.31.76
 	github.com/strongo/validation v0.0.19
 	go.uber.org/mock v0.6.0
 	golang.org/x/text v0.44.0
