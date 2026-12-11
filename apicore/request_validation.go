@@ -27,7 +27,8 @@ type VerifyAuthenticatedRequestAndDecodeBodyFunc = func(
 	request facade.Request,
 ) (ctx context.Context, userContext facade.UserContext, err error)
 
-// VerifyAuthenticatedRequestAndDecodeBody decodes & verifies an HTTP request
+// VerifyAuthenticatedRequestAndDecodeBody decodes & verifies an HTTP request.
+// A returned error has already been written to the response (httpserver.IsResponded).
 var VerifyAuthenticatedRequestAndDecodeBody = func(
 	w http.ResponseWriter, r *http.Request,
 	options verify.RequestOptions,
@@ -45,7 +46,8 @@ var VerifyAuthenticatedRequestAndDecodeBody = func(
 
 //var NewAuthContext func(r *http.Request) (facade.AuthContext, error)
 
-// VerifyRequestAndCreateUserContext runs common checks
+// VerifyRequestAndCreateUserContext runs common checks.
+// A returned error has already been written to the response (httpserver.IsResponded).
 var VerifyRequestAndCreateUserContext = func(
 	w http.ResponseWriter, r *http.Request, options verify.RequestOptions,
 ) (ctxWithUser facade.ContextWithUser, err error) {

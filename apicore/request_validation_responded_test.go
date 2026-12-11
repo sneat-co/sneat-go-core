@@ -98,7 +98,7 @@ func TestVerifyRequestAndCreateUserContext_bodylessDeleteWithNoContentOptions(t 
 	}
 }
 
-func TestVerifyRequest_writesNothing(t *testing.T) {
+func TestVerifyRequest_writesNothingOnContentLengthError(t *testing.T) {
 	withSignedInUser(t)
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodDelete, "http://localhost/", nil)

@@ -38,7 +38,8 @@ var Execute = func(
 
 	_, err := VerifyRequest(w, r, verifyOptions)
 	if err != nil {
-		// VerifyRequest writes nothing: without this the caller got an empty 200.
+		// VerifyRequest leaves all but a bad origin unwritten (without this the
+		// caller got an empty 200); HandleError skips the responded bad origin.
 		httpserver.HandleError(ctx, err, "Execute", w, r)
 		return
 	}
