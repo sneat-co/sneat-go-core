@@ -38,7 +38,8 @@ var Execute = func(
 
 	_, err := VerifyRequest(w, r, verifyOptions)
 	if err != nil {
-		logus.Errorf(ctx, "failed to verify request: %v", err)
+		// VerifyRequest writes nothing: without this the caller got an empty 200.
+		httpserver.HandleError(ctx, err, "Execute", w, r)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodDelete {

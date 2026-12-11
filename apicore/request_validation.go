@@ -64,15 +64,19 @@ var VerifyRequestAndCreateUserContext = func(
 	//	httpserver.HandleError(err, from, w, r)
 	//	return
 	//}
+	// Each failure is written here once and returned marked as responded, so a
+	// caller's own httpserver.HandleError does not append a second error body.
 	var ctx context.Context
 	if ctx, err = VerifyRequest(w, r, options); err != nil {
 		httpserver.HandleError(ctx, err, from, w, r)
+		err = httpserver.Responded(err)
 		return
 	}
 	if token := sneatauth.AuthTokenFromContext(ctx); token != nil {
 		if strings.TrimSpace(token.UID) == "" {
 			err = fmt.Errorf("%w: auth token has a blank user ID", facade.ErrUnauthorized)
 			httpserver.HandleError(ctx, err, from, w, r)
+			err = httpserver.Responded(err)
 			return
 		}
 		ctxWithUser = facade.NewContextWithUserID(ctx, token.UID)
@@ -112,7 +116,8 @@ var VerifyRequestAndCreateUserContext = func(
 // GetAuthTokenFromHttpRequest gets an auth token from HTTP request
 var GetAuthTokenFromHttpRequest func(r *http.Request, authRequired bool) (token *sneatauth.Token, err error)
 
-// VerifyRequest runs common checks
+// VerifyRequest runs common checks. It writes nothing to the response: a caller
+// writes the returned error (VerifyRequestAndCreateUserContext does).
 var VerifyRequest = func(w http.ResponseWriter, r *http.Request, options verify.RequestOptions) (ctx context.Context, err error) {
 	ctx = r.Context()
 	if !httpserver.AccessControlAllowOrigin(w, r) {
@@ -120,8 +125,6 @@ var VerifyRequest = func(w http.ResponseWriter, r *http.Request, options verify.
 		return
 	}
 	if err = validateContentLength(r, options.MinimumContentLength(), options.MaximumContentLength()); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(err.Error()))
 		return
 	}
 
@@ -143,13 +146,14 @@ var VerifyRequest = func(w http.ResponseWriter, r *http.Request, options verify.
 	return
 }
 
-// DecodeRequestBody decodes body of HTTP request into a provide struct
+// DecodeRequestBody decodes body of HTTP request into a provide struct.
+// A returned error has already been written to the response (httpserver.IsResponded).
 func DecodeRequestBody(w http.ResponseWriter, r *http.Request, request facade.Request) (err error) {
 	if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPut {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		err = fmt.Errorf("decoding request body is not supported for %s method", r.Method)
 		_, _ = fmt.Fprint(w, err.Error())
-		return err
+		return httpserver.Responded(err)
 	}
 	if r.ContentLength > 0 {
 		ctx := r.Context()
@@ -159,7 +163,7 @@ func DecodeRequestBody(w http.ResponseWriter, r *http.Request, request facade.Re
 			var body []byte
 			if body, err = io.ReadAll(r.Body); err != nil {
 				_, _ = fmt.Fprintf(w, "Failed to read request body: %v", err)
-				return err
+				return httpserver.Responded(err)
 			}
 			logus.Debugf(ctx, "REQUEST BODY:\n%s", string(body))
 			reader = bytes.NewReader(body)
@@ -167,14 +171,14 @@ func DecodeRequestBody(w http.ResponseWriter, r *http.Request, request facade.Re
 		if err = json.UnmarshalDecode(jsontext.NewDecoder(reader), request, jsonv1.DefaultOptionsV1()); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = fmt.Fprintf(w, "Failed to decode request body as JSON: %v", err)
-			return err
+			return httpserver.Responded(err)
 		}
 		if err = request.Validate(); err != nil {
 			// Any failure of the request's own Validate() is the caller's fault, whichever flavour of
 			// validation error it is (e.g. a "bad record" field error is still a bad request here).
 			err = badRequestError{fmt.Errorf("request struct decoded from HTTP request body failed initial validation %T: %w", request, err)}
 			httpserver.HandleError(r.Context(), err, "DecodeRequestBody", w, r)
-			return err
+			return httpserver.Responded(err)
 		}
 	}
 	return nil
