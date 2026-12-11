@@ -32,11 +32,11 @@ type errorResponse struct {
 // HandleError handles error and returns appropriate HTTP status code and error details as JSON.
 // It writes nothing for an error already marked with Responded: that response is written.
 var HandleError = func(ctx context.Context, err error, from string, w http.ResponseWriter, r *http.Request) {
-	if ctx == nil {
-		ctx = r.Context()
-	}
 	if IsResponded(err) {
 		return
+	}
+	if ctx == nil {
+		ctx = r.Context()
 	}
 	if flag.Lookup("test.v") == nil { // do not log errors during mock_module
 		logus.Errorf(ctx, "HandleError: from=%s; error: %s", from, err)

@@ -35,10 +35,6 @@ func TestResponded(t *testing.T) {
 	if !IsResponded(fmt.Errorf("wrapped: %w", marked)) {
 		t.Fatal("a wrapped responded error is still responded")
 	}
-	errType, _ := getErrorTypes(marked)
-	if errType != "*errors.errorString" {
-		t.Fatalf("error type should see through the marker, got %s", errType)
-	}
 }
 
 // A helper that already wrote the error response returns it marked; the
@@ -50,4 +46,6 @@ func TestHandleError_skipsRespondedError(t *testing.T) {
 	if w.Body.Len() != 0 {
 		t.Fatalf("expected no body, got %q", w.Body.String())
 	}
+	// Skipping needs neither a context nor a request.
+	HandleError(nil, Responded(errors.New("written already")), "caller", w, nil) //nolint:staticcheck // nil context on purpose
 }

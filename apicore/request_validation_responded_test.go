@@ -160,6 +160,49 @@ type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
 
+// A disallowed origin is written once (403 by AccessControlAllowOrigin), by
+// every path: VerifyRequestAndCreateUserContext, Execute and a handler's
+// own HandleError or ReturnJSON afterwards.
+func TestBadOrigin_writesOneBody(t *testing.T) {
+	withSignedInUser(t)
+	badOrigin := func() *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/", strings.NewReader(`{"name":"x"}`))
+		r.Header.Set("Origin", "ftp://evil.com")
+		return r
+	}
+	check := func(t *testing.T, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusForbidden || strings.Count(w.Body.String(), "Unsupported origin") != 1 || strings.Contains(w.Body.String(), "{") {
+			t.Fatalf("expected one 403 body, got %d %q", w.Code, w.Body.String())
+		}
+	}
+	t.Run("VerifyRequestAndCreateUserContext", func(t *testing.T) {
+		w, r := httptest.NewRecorder(), badOrigin()
+		ctx, err := VerifyRequestAndCreateUserContext(w, r, verify.DefaultJsonWithAuthRequired)
+		if !errors.Is(err, errBadOrigin) || !httpserver.IsResponded(err) {
+			t.Fatalf("expected a responded bad origin error, got %v", err)
+		}
+		httpserver.HandleError(ctx, err, "handler", w, r)
+		ReturnJSON(ctx, w, r, http.StatusOK, err, nil)
+		check(t, w)
+	})
+	t.Run("Execute", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		Execute(w, badOrigin(), nil, verify.DefaultJsonWithAuthRequired, http.StatusOK, nil, nil)
+		check(t, w)
+	})
+}
+
+// ReturnJSON writes a 401 as raw text itself; a responded 401 must not be appended.
+func TestReturnJSON_skipsRespondedUnauthorized(t *testing.T) {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "http://localhost/", nil)
+	ReturnJSON(r.Context(), w, r, http.StatusOK, httpserver.Responded(facade.ErrUnauthorized), nil)
+	if w.Body.Len() != 0 {
+		t.Fatalf("expected nothing written, got %q", w.Body.String())
+	}
+}
+
 // Execute used to log a failed verification and return an empty 200.
 func TestExecute_writesVerificationError(t *testing.T) {
 	withSignedInUser(t)

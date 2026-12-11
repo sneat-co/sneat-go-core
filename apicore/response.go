@@ -63,6 +63,9 @@ func ReturnError(ctx context.Context, w http.ResponseWriter, r *http.Request, er
 // If passed err is not nil, the response is ignored and an error content is returned as response body.
 func ReturnJSON(ctx context.Context, w http.ResponseWriter, r *http.Request, successStatusCode int, err error, response interface{}) {
 	if err != nil {
+		if httpserver.IsResponded(err) {
+			return
+		}
 		if errors.Is(err, facade.ErrUnauthorized) || errors.Is(err, facade.ErrUnauthenticated) {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = fmt.Fprint(w, err.Error())

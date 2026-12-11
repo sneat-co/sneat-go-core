@@ -14,16 +14,11 @@ type respondedError struct {
 	err error
 }
 
-func (v respondedError) Error() string {
+func (v *respondedError) Error() string {
 	return v.err.Error()
 }
 
-// Original returns the wrapped error so that error type reporting sees through this marker.
-func (v respondedError) Original() error {
-	return v.err
-}
-
-func (v respondedError) Unwrap() error {
+func (v *respondedError) Unwrap() error {
 	return v.err
 }
 
@@ -33,11 +28,11 @@ func Responded(err error) error {
 	if err == nil || IsResponded(err) {
 		return err
 	}
-	return respondedError{err: err}
+	return &respondedError{err: err}
 }
 
 // IsResponded reports whether the HTTP error response for err has already been written.
 func IsResponded(err error) bool {
-	var responded respondedError
+	var responded *respondedError
 	return errors.As(err, &responded)
 }

@@ -116,12 +116,14 @@ var VerifyRequestAndCreateUserContext = func(
 // GetAuthTokenFromHttpRequest gets an auth token from HTTP request
 var GetAuthTokenFromHttpRequest func(r *http.Request, authRequired bool) (token *sneatauth.Token, err error)
 
-// VerifyRequest runs common checks. It writes nothing to the response: a caller
-// writes the returned error (VerifyRequestAndCreateUserContext does).
+// VerifyRequest runs common checks. Only a disallowed origin is written here
+// (403, by httpserver.AccessControlAllowOrigin), and that error is returned
+// marked as responded. Every other error is left for the caller to write
+// (VerifyRequestAndCreateUserContext does).
 var VerifyRequest = func(w http.ResponseWriter, r *http.Request, options verify.RequestOptions) (ctx context.Context, err error) {
 	ctx = r.Context()
 	if !httpserver.AccessControlAllowOrigin(w, r) {
-		err = errBadOrigin
+		err = httpserver.Responded(errBadOrigin)
 		return
 	}
 	if err = validateContentLength(r, options.MinimumContentLength(), options.MaximumContentLength()); err != nil {
