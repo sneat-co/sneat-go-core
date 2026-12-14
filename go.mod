@@ -4,7 +4,7 @@ module github.com/sneat-co/sneat-go-core
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/crediterra/money v0.4.3
@@ -19,7 +19,7 @@ require (
 	github.com/strongo/strongoapp v0.31.77
 	github.com/strongo/validation v0.0.20
 	go.uber.org/mock v0.6.0
-	golang.org/x/text v0.44.0
+	golang.org/x/text v0.45.0
 )
 
 require (
