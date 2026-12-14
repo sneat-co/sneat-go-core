@@ -14,7 +14,7 @@ require (
 	github.com/strongo/analytics v0.2.14
 	github.com/strongo/delaying v0.3.1
 	github.com/strongo/gotwilio v0.0.0-20160123000810-f024bbefe80f
-	github.com/strongo/logus v0.4.9
+	github.com/strongo/logus v0.4.10
 	github.com/strongo/slice v0.3.17
 	github.com/strongo/strongoapp v0.31.77
 	github.com/strongo/validation v0.0.20
