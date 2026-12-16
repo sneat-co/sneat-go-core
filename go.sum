@@ -18,8 +18,8 @@ github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+
 github.com/stretchr/testify v1.5.1/go.mod h1:5W2xD1RspED5o8YsWQXVCued0rvSQ+mT+I5cxcmMvtA=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/strongo/analytics v0.2.14 h1:qEKFbrw4qdONhk8+Dih+CWYleqoEwb96OF2vQuDEeHI=
-github.com/strongo/analytics v0.2.14/go.mod h1:3J8YN1msEH9uzVapEFsxdvTY5WM/okIOYVWmhYPQ0so=
+github.com/strongo/analytics v0.2.15 h1:DteO2gCATm/84Kjtel49TuTCZ35+TXCteerbnuwvs6M=
+github.com/strongo/analytics v0.2.15/go.mod h1:/yn3X1wOe28ggXURijM4gpudgn4S3r3noqiwCbHohk0=
 github.com/strongo/decimal v0.1.2 h1:/LHdX9zJTUPpEM2cuQhnwCWNWLCUwG0BJMyOetpryY8=
 github.com/strongo/decimal v0.1.2/go.mod h1:uKFgetJbR2uT026stdbK54ELXTH9h0vZOPPOp7DAODk=
 github.com/strongo/delaying v0.3.1 h1:8dJdyHIs+PA2C1MNdmAyuBAgbdkZNPcvqPgHnCjbKw8=
