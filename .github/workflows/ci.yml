@@ -15,13 +15,8 @@ on:
   pull_request:
     branches:
       - '**'
-    paths:
-      - '.github/renovate.json'
-      - '.github/workflows/**.yml'
-      - '**/go.*'
-      - '**/*.go'
-      - 'firestorepolicy/root-collections.json'
-      - '.ci/**'
+    # `main` requires this workflow's checks. Do not path-filter PRs: a skipped
+    # workflow never reports required checks, leaving docs/spec PRs stuck.
 
 jobs:
 
