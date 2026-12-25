@@ -188,6 +188,8 @@ func TestHandleError_StatusMapping(t *testing.T) {
 		{"bad_request_field_value", validation.NewErrBadRequestFieldValue("f", "bad"), http.StatusBadRequest},
 		{"bad_request_field_value_wrapped", fmt.Errorf("w2: %w", fmt.Errorf("w1: %w", validation.NewErrBadRequestFieldValue("f", "bad"))), http.StatusBadRequest},
 		{"validation_bad_request_error", validation.NewBadRequestError(errors.New("x")), http.StatusBadRequest},
+		{"not_found_wrapped", fmt.Errorf("list: %w", facade.ErrNotFound), http.StatusNotFound},
+		{"conflict_wrapped", fmt.Errorf("item: %w", facade.ErrConflict), http.StatusConflict},
 		{"missing_request_field", validation.NewErrRequestIsMissingRequiredField("f"), http.StatusBadRequest},
 		{"facade_ErrBadRequest", facade.ErrBadRequest, http.StatusBadRequest},
 		{"facade_ErrBadRequest_wrapped", fmt.Errorf("ctx: %w", fmt.Errorf("%w: Content-Length", facade.ErrBadRequest)), http.StatusBadRequest},
