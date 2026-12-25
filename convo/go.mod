@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
-	github.com/sneat-co/sneat-go-core v0.91.14
+	github.com/sneat-co/sneat-go-core v0.92.0
 	github.com/sneat-co/sneat-go-core/convospec v0.1.3
 	github.com/strongo/random v0.0.3
 	github.com/strongo/validation v0.0.21
