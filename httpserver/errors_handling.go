@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/sneat-co/sneat-go-core/capturer"
+	"github.com/sneat-co/sneat-go-core/facade"
 	"github.com/sneat-co/sneat-go-core/monitoring"
 	"github.com/strongo/logus"
 	"net/http"
@@ -56,6 +57,10 @@ var HandleError = func(ctx context.Context, err error, from string, w http.Respo
 		statusCode = http.StatusUnauthorized
 	case IsForbiddenError(err):
 		statusCode = http.StatusForbidden
+	case errors.Is(err, facade.ErrNotFound):
+		statusCode = http.StatusNotFound
+	case errors.Is(err, facade.ErrConflict):
+		statusCode = http.StatusConflict
 	default:
 		statusCode = http.StatusInternalServerError
 	}
