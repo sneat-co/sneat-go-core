@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
-	github.com/sneat-co/sneat-go-core v0.93.2
+	github.com/sneat-co/sneat-go-core v0.93.4
 	github.com/sneat-co/sneat-go-core/convospec v0.1.3
 	github.com/strongo/random v0.0.3
 	github.com/strongo/validation v0.0.21
@@ -25,7 +25,7 @@ require (
 	github.com/mschoch/smat v0.2.0 // indirect
 	github.com/pb33f/ordered-map/v2 v2.3.1 // indirect
 	github.com/standard-webhooks/standard-webhooks/libraries v0.0.1 // indirect
-	github.com/strongo/analytics v0.2.17 // indirect
+	github.com/strongo/analytics v0.2.18 // indirect
 	github.com/strongo/logus v0.4.11 // indirect
 	github.com/tidwall/gjson v1.18.0 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
