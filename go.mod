@@ -11,9 +11,9 @@ require (
 	github.com/dal-go/dalgo v0.105.6
 	github.com/dal-go/record v0.1.6-0.20261201094123-a7001b3b931a
 	github.com/stretchr/testify v1.12.1
-	github.com/strongo/analytics v0.2.17
+	github.com/strongo/analytics v0.2.18
 	github.com/strongo/delaying v0.3.1
-	github.com/strongo/gotwilio v0.0.0-20160123000810-f024bbefe80f
+	github.com/strongo/gotwilio v0.0.1
 	github.com/strongo/logus v0.4.11
 	github.com/strongo/slice v0.3.18
 	github.com/strongo/strongoapp v0.31.78
