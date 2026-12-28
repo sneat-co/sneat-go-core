@@ -16,6 +16,15 @@ QnAStage is registered with default placement, not space-only: besides its
 Space records under `spaces/{space}/ext/qnastage`, it owns two global paths
 outside any Space, the public show note `ext/qnastage/showStamps/{stampID}` and
 the short-address claims `ext/qnastage/slugNamespaces/show/claims/{code}`.
+Hextlers uses default placement for its cross-Space game records at
+`ext/hextlers/hextlersGames/{gameId}` and the approved descendants, including
+`hextlersCommands/{idHash}`. Its participant summaries live at
+`ext/hextlers/hextlersHistory/{gameId}`. The approved Firestore-only layout also
+uses `hextlersLookups/{hash}` and `hextlersArchives/{gameId}` below the same
+extension. Space- and user-scoped placement remain unused. Shared hybrid game
+authority and its descendants require server-only Firebase Rules, and summary
+reads require participant authorization. Registration controls placement only.
+[Hextlers layout approval](https://github.com/sneat-games/hextlers/issues/31#issuecomment-8157508793).
 Videostreaming is registered with default placement, not space-only: it owns
 the global channel records at
 `ext/videostreaming/platforms/{platform}/channels/{channelID}` with
