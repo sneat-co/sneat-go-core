@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 	"sync"
-	"sync/atomic"
 
 	"github.com/dal-go/dalgo/dal"
 	"github.com/dal-go/record"
@@ -12,8 +11,23 @@ import (
 )
 
 // WriteObserver observes records written through databases returned by GetSneatDB.
+//
+// An observer sees only databases obtained from GetSneatDB after SetSneatDBWriteObserver
+// is called, so a host must set it before taking any database handle.
+//
+// This hook is for the Firestore host: dalgo's in-memory database can hold its lock
+// during a transaction callback, so a read through db in BeforeCommit would wait forever.
+//
+// Multi-record writes (SetMulti, InsertMulti, UpdateMulti, DeleteMulti) can stage
+// earlier items before returning an error. If a caller ignores that error and commits,
+// every key from the call that has an ID is reported. A key too many is harmless for
+// the observer; a missing committed key is not.
 type WriteObserver interface {
-	// BeforeCommit runs once per transaction attempt, after the caller's function succeeded and before the commit. keys are the distinct records written in this attempt, in first-written order. db is for reads outside the transaction. Writes made through tx here are part of the same commit and are not observed again. An error aborts the transaction.
+	// BeforeCommit runs once per transaction attempt, after the caller's function
+	// succeeded and before the commit. keys are distinct copies of the keys written
+	// in this attempt, in first-written order. BeforeCommit may read through db with
+	// Get and queries, but must not start a transaction on db. Writes made through tx
+	// here join the same commit and are not observed again. An error aborts the transaction.
 	BeforeCommit(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error
 	// AfterCommit runs once after a successful commit with the keys of the committed attempt.
 	AfterCommit(ctx context.Context, keys []*record.Key)
@@ -44,6 +58,10 @@ func observeSneatDB(db dal.DB) dal.DB {
 	if observer == nil {
 		return db
 	}
+	switch db.(type) {
+	case *observedDB, *observedWriteDB:
+		return db
+	}
 	base := &observedDB{DB: db, observer: observer}
 	if _, ok := db.(dal.WriteSession); ok {
 		return &observedWriteDB{observedDB: base}
@@ -72,22 +90,23 @@ func (db *observedDB) Select(ctx context.Context, query dal.Query) (dal.Reader, 
 	return db.ExecuteQueryToRecordsReader(ctx, query)
 }
 
-// RunReadwriteTransaction observes every successful write in each attempt and
-// runs BeforeCommit before commit and AfterCommit once after a successful commit.
+// RunReadwriteTransaction observes every write in each attempt and runs
+// BeforeCommit before commit and AfterCommit once after a successful commit.
 func (db *observedDB) RunReadwriteTransaction(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
-	// Skip double-observation when an already-observed DB is wrapped again
-	// (directly or across ProtectSneatDB) during entry into the same transaction.
-	if entering, ok := ctx.Value(enteringObservedTxKey{}).(*atomic.Bool); ok && entering.Load() {
+	// Skip double-observation when an already-observed DB sits behind an
+	// intermediate wrapper (e.g. ProtectSneatDB or a retrying layer). Using an
+	// immutable bool ensures retries of an intermediate layer still see true.
+	if entering, _ := ctx.Value(enteringObservedTxKey{}).(bool); entering {
 		return db.DB.RunReadwriteTransaction(ctx, f, options...)
 	}
 
-	var entering atomic.Bool
-	entering.Store(true)
-	callCtx := context.WithValue(ctx, enteringObservedTxKey{}, &entering)
+	callCtx := context.WithValue(ctx, enteringObservedTxKey{}, true)
 
 	var committedKeys []*record.Key
 	err := db.DB.RunReadwriteTransaction(callCtx, func(workerCtx context.Context, tx dal.ReadwriteTransaction) error {
-		entering.Store(false)
+		// Shadow to false for the worker so separate transactions started from
+		// workerCtx are still observed.
+		workerCtx = context.WithValue(workerCtx, enteringObservedTxKey{}, false)
 		committedKeys = nil
 		obsTx := newObservedTx(tx)
 		if err := f(dal.NewContextWithTransaction(workerCtx, obsTx), obsTx); err != nil {
@@ -100,7 +119,7 @@ func (db *observedDB) RunReadwriteTransaction(ctx context.Context, f dal.RWTxWor
 		// Hand BeforeCommit the raw inner tx in both argument and context so
 		// observer writes join this commit without being observed again.
 		beforeCtx := dal.NewContextWithTransaction(workerCtx, tx)
-		if err := db.observer.BeforeCommit(beforeCtx, db.DB, tx, slices.Clone(keys)); err != nil {
+		if err := db.observer.BeforeCommit(beforeCtx, db.DB, tx, cloneKeys(keys)); err != nil {
 			return err
 		}
 		committedKeys = keys
@@ -204,20 +223,62 @@ func (t *observedTx) Select(ctx context.Context, query dal.Query) (dal.Reader, e
 	return t.tx.ExecuteQueryToRecordsReader(ctx, query)
 }
 
+func hasKeyID(key *record.Key) bool {
+	if key == nil || key.Validate() != nil {
+		return false
+	}
+	for k := key; k != nil; k = k.Parent() {
+		if k.ID == nil || k.ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneKey copies a record.Key and its parent chain because record.Key has no
+// built-in copy method and callers may reuse or mutate keys after writing.
+func cloneKey(key *record.Key) *record.Key {
+	if key == nil {
+		return nil
+	}
+	copied := record.NewKeyWithParentAndID(cloneKey(key.Parent()), key.Collection(), "")
+	if fields, ok := key.ID.([]record.FieldVal); ok {
+		copied.ID = slices.Clone(fields)
+	} else {
+		copied.ID = key.ID
+	}
+	copied.IDKind = key.IDKind
+	return copied
+}
+
+func cloneKeys(keys []*record.Key) []*record.Key {
+	out := make([]*record.Key, len(keys))
+	for i, key := range keys {
+		out[i] = cloneKey(key)
+	}
+	return out
+}
+
 func (t *observedTx) recordKey(key *record.Key) {
-	id := key.String()
+	if !hasKeyID(key) {
+		return
+	}
+	copied := cloneKey(key)
+	id := copied.String()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, exists := t.seen[id]; exists {
 		return
 	}
 	t.seen[id] = struct{}{}
-	t.keys = append(t.keys, key)
+	t.keys = append(t.keys, copied)
 }
 
 func (t *observedTx) recordRecords(records []record.Record) {
 	for _, rec := range records {
-		t.recordKey(rec.Key())
+		if rec != nil {
+			t.recordKey(rec.Key())
+		}
 	}
 }
 
@@ -233,6 +294,8 @@ func (t *observedTx) writtenKeys() []*record.Key {
 	return slices.Clone(t.keys)
 }
 
+// Single-record writes in dalgo2firestore only append to the transaction buffer
+// after validation succeeds, so a failed single write stages nothing and is not reported.
 func (t *observedTx) Set(ctx context.Context, rec record.Record) error {
 	if err := t.tx.Set(ctx, rec); err != nil {
 		return err
@@ -241,12 +304,12 @@ func (t *observedTx) Set(ctx context.Context, rec record.Record) error {
 	return nil
 }
 
+// Multi-record writes can stage earlier items before failing; report every key
+// with an ID even on error so an ignored error cannot hide committed writes.
 func (t *observedTx) SetMulti(ctx context.Context, records []record.Record) error {
-	if err := t.tx.SetMulti(ctx, records); err != nil {
-		return err
-	}
+	err := t.tx.SetMulti(ctx, records)
 	t.recordRecords(records)
-	return nil
+	return err
 }
 
 func (t *observedTx) Insert(ctx context.Context, rec record.Record, opts ...dal.InsertOption) error {
@@ -259,11 +322,9 @@ func (t *observedTx) Insert(ctx context.Context, rec record.Record, opts ...dal.
 }
 
 func (t *observedTx) InsertMulti(ctx context.Context, records []record.Record, opts ...dal.InsertOption) error {
-	if err := t.tx.InsertMulti(ctx, records, opts...); err != nil {
-		return err
-	}
+	err := t.tx.InsertMulti(ctx, records, opts...)
 	t.recordRecords(records)
-	return nil
+	return err
 }
 
 func (t *observedTx) Update(ctx context.Context, key *record.Key, updates []update.Update, preconditions ...dal.Precondition) error {
@@ -283,11 +344,9 @@ func (t *observedTx) UpdateRecord(ctx context.Context, rec record.Record, update
 }
 
 func (t *observedTx) UpdateMulti(ctx context.Context, keys []*record.Key, updates []update.Update, preconditions ...dal.Precondition) error {
-	if err := t.tx.UpdateMulti(ctx, keys, updates, preconditions...); err != nil {
-		return err
-	}
+	err := t.tx.UpdateMulti(ctx, keys, updates, preconditions...)
 	t.recordKeys(keys)
-	return nil
+	return err
 }
 
 func (t *observedTx) Delete(ctx context.Context, key *record.Key) error {
@@ -299,11 +358,9 @@ func (t *observedTx) Delete(ctx context.Context, key *record.Key) error {
 }
 
 func (t *observedTx) DeleteMulti(ctx context.Context, keys []*record.Key) error {
-	if err := t.tx.DeleteMulti(ctx, keys); err != nil {
-		return err
-	}
+	err := t.tx.DeleteMulti(ctx, keys)
 	t.recordKeys(keys)
-	return nil
+	return err
 }
 
 var (
