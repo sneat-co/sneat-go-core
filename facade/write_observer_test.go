@@ -1189,6 +1189,58 @@ func TestWriteObserver_FirestoreGuardStillRefusesUnapprovedRoot(t *testing.T) {
 	}
 }
 
+// Pins the documented contract: a caller's narrower policy also covers the observer,
+// and a refused observer write aborts the caller's transaction instead of being lost.
+func TestWriteObserver_CallerPolicyAlsoCoversObserver(t *testing.T) {
+	raw := sneatmemdb.New()
+	callerKey := record.NewKeyWithID("spaces", "s1")
+	observerKey := record.NewKeyWithID("users", "u1")
+	obs := &spyObserver{beforeHook: func(ctx context.Context, _ dal.DB, tx dal.ReadwriteTransaction, _ []*record.Key) error {
+		return tx.Set(ctx, record.NewRecordWithData(observerKey, map[string]any{"n": 1}))
+	}}
+	setTestObserver(t, obs)
+	db, err := GetSneatDB(WithSneatDB(context.Background(), firestoreWriteNamedDB{DB: raw, WriteSession: raw.(dal.WriteSession)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		roots   []string
+		refused bool
+	}{
+		{"observer_not_allowed", []string{"spaces"}, true},
+		{"observer_allowed", []string{"spaces", "users"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obs.afterCalls = nil
+			var rules []access.Rule
+			for _, root := range tc.roots {
+				rules = append(rules, access.Collection(root, access.Allow(access.Set)))
+			}
+			policy, err := access.NewPolicy("caller", rules...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = db.RunReadwriteTransaction(access.WithPolicy(context.Background(), policy), func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.Set(ctx, record.NewRecordWithData(callerKey, map[string]any{"title": "Family"}))
+			})
+			exists, existsErr := raw.Exists(context.Background(), callerKey)
+			if existsErr != nil {
+				t.Fatal(existsErr)
+			}
+			if tc.refused {
+				if !errors.Is(err, access.ErrAccessDenied) || exists || len(obs.afterCalls) != 0 {
+					t.Fatalf("err=%v exists=%v after=%v, want a refused transaction", err, exists, obs.afterCalls)
+				}
+				return
+			}
+			if err != nil || !exists || len(obs.afterCalls) != 1 {
+				t.Fatalf("err=%v exists=%v after=%v, want an observed commit", err, exists, obs.afterCalls)
+			}
+		})
+	}
+}
+
 func TestWriteObserver_ContextTransactionReadsSelectAndNestedUse(t *testing.T) {
 	ctx := context.Background()
 	raw := sneatmemdb.New()

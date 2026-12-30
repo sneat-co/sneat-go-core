@@ -24,6 +24,18 @@ import (
 // every key from the call that has an ID is reported. A key too many is harmless for
 // the observer; a missing committed key is not.
 //
+// The observer's reads and writes are checked against the same access policies as
+// the caller's. A caller that narrows its context with access.WithPolicy must also
+// allow what the observer reads and writes, or its transaction is refused.
+//
+// While an observer is set, access.BindDB does not recognise the database from
+// GetSneatDB and refuses every request that has no policy in its context. Bind a
+// policy with access.WithPolicy instead.
+//
+// A database that supports direct writes (Firestore does not) runs each of them in
+// a transaction of its own, so a direct write inside a transaction callback is
+// refused as a nested transaction.
+//
 // A wrapper around an already-observed database can cause the same write to be
 // reported twice, so observers must tolerate duplicate notifications.
 type WriteObserver interface {
