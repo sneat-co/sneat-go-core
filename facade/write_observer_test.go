@@ -1189,53 +1189,64 @@ func TestWriteObserver_FirestoreGuardStillRefusesUnapprovedRoot(t *testing.T) {
 	}
 }
 
-// Pins the documented contract: a caller's narrower policy also covers the observer,
-// and a refused observer write aborts the caller's transaction instead of being lost.
+// Pins the documented contract: a caller's narrower policy also covers what the
+// observer reads through db and writes through tx, and a refusal aborts the
+// caller's transaction instead of losing the observer's record.
 func TestWriteObserver_CallerPolicyAlsoCoversObserver(t *testing.T) {
-	raw := sneatmemdb.New()
+	ctx := context.Background()
 	callerKey := record.NewKeyWithID("spaces", "s1")
-	observerKey := record.NewKeyWithID("users", "u1")
-	obs := &spyObserver{beforeHook: func(ctx context.Context, _ dal.DB, tx dal.ReadwriteTransaction, _ []*record.Key) error {
-		return tx.Set(ctx, record.NewRecordWithData(observerKey, map[string]any{"n": 1}))
-	}}
-	setTestObserver(t, obs)
-	db, err := GetSneatDB(WithSneatDB(context.Background(), firestoreWriteNamedDB{DB: raw, WriteSession: raw.(dal.WriteSession)}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	readKey := record.NewKeyWithID("users", "u1")
+	writtenKey := record.NewKeyWithID("users", "u2")
 	for _, tc := range []struct {
-		name    string
-		roots   []string
-		refused bool
+		name          string
+		observerMay   access.Operations
+		wantReadError bool
+		refused       bool
 	}{
-		{"observer_not_allowed", []string{"spaces"}, true},
-		{"observer_allowed", []string{"spaces", "users"}, false},
+		{"read_refused", access.Set, true, true},
+		{"write_refused", access.Get, false, true},
+		{"both_allowed", access.Get | access.Set, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			obs.afterCalls = nil
-			var rules []access.Rule
-			for _, root := range tc.roots {
-				rules = append(rules, access.Collection(root, access.Allow(access.Set)))
+			raw := sneatmemdb.New()
+			if err := raw.(dal.WriteSession).Set(ctx, record.NewRecordWithData(readKey, map[string]any{"n": 1})); err != nil {
+				t.Fatal(err)
 			}
-			policy, err := access.NewPolicy("caller", rules...)
+			var readErr error
+			obs := &spyObserver{beforeHook: func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, _ []*record.Key) error {
+				var data map[string]any
+				if readErr = db.Get(ctx, record.NewRecordWithData(readKey, &data)); readErr != nil {
+					return readErr
+				}
+				return tx.Set(ctx, record.NewRecordWithData(writtenKey, map[string]any{"n": 2}))
+			}}
+			setTestObserver(t, obs)
+			db, err := GetSneatDB(WithSneatDB(ctx, firestoreWriteNamedDB{DB: raw, WriteSession: raw.(dal.WriteSession)}))
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = db.RunReadwriteTransaction(access.WithPolicy(context.Background(), policy), func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			policy, err := access.NewPolicy("caller",
+				access.Collection("spaces", access.Allow(access.Set)),
+				access.Collection("users", access.Allow(tc.observerMay)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = db.RunReadwriteTransaction(access.WithPolicy(ctx, policy), func(ctx context.Context, tx dal.ReadwriteTransaction) error {
 				return tx.Set(ctx, record.NewRecordWithData(callerKey, map[string]any{"title": "Family"}))
 			})
-			exists, existsErr := raw.Exists(context.Background(), callerKey)
-			if existsErr != nil {
-				t.Fatal(existsErr)
+			if errors.Is(err, access.ErrAccessDenied) != tc.refused || !tc.refused && err != nil {
+				t.Fatalf("err = %v, want refused = %v", err, tc.refused)
 			}
-			if tc.refused {
-				if !errors.Is(err, access.ErrAccessDenied) || exists || len(obs.afterCalls) != 0 {
-					t.Fatalf("err=%v exists=%v after=%v, want a refused transaction", err, exists, obs.afterCalls)
+			if (readErr != nil) != tc.wantReadError {
+				t.Fatalf("observer read error = %v, want one = %v", readErr, tc.wantReadError)
+			}
+			for _, key := range []*record.Key{callerKey, writtenKey} {
+				if exists, err := raw.Exists(ctx, key); err != nil || exists == tc.refused {
+					t.Fatalf("%s: exists = %v, err = %v, want exists = %v", key, exists, err, !tc.refused)
 				}
-				return
 			}
-			if err != nil || !exists || len(obs.afterCalls) != 1 {
-				t.Fatalf("err=%v exists=%v after=%v, want an observed commit", err, exists, obs.afterCalls)
+			if committed := len(obs.afterCalls) == 1; committed == tc.refused {
+				t.Fatalf("AfterCommit calls = %d, refused = %v", len(obs.afterCalls), tc.refused)
 			}
 		})
 	}

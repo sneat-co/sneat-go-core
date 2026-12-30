@@ -28,9 +28,10 @@ import (
 // the caller's. A caller that narrows its context with access.WithPolicy must also
 // allow what the observer reads and writes, or its transaction is refused.
 //
-// While an observer is set, access.BindDB does not recognise the database from
-// GetSneatDB and refuses every request that has no policy in its context. Bind a
-// policy with access.WithPolicy instead.
+// Do not use access.BindDB on a database from GetSneatDB while an observer is set.
+// It does not recognise the wrapper and adds a guard of its own around it: requests
+// without any policy are refused, and a bound policy does not cover the observer.
+// Pass policies in the context of each operation with access.WithPolicy instead.
 //
 // A database that supports direct writes (Firestore does not) runs each of them in
 // a transaction of its own, so a direct write inside a transaction callback is
