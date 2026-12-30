@@ -101,12 +101,28 @@ func uninitializedSneatDBProvider(context.Context) (dal.DB, error) {
 	panic(err)
 }
 
-// resolveProtectedSneatDB applies placement after resolving both default and
-// request-scoped providers, so a context override cannot remove the guard.
+// resolveProtectedSneatDB applies placement and write observation after
+// resolving both default and request-scoped providers, so a context override
+// cannot remove either guard.
 func resolveProtectedSneatDB(ctx context.Context, provider SneatDBProvider) (dal.DB, error) {
 	db, err := provider(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return ProtectSneatDB(db)
+	observer := getSneatDBWriteObserver()
+	// *observedDB and *observedWriteDB are only created here, after ProtectSneatDB,
+	// so returning an already-observed handle as is keeps its guard and avoids
+	// double wrapping. If the observer was cleared or changed, unwrap to the inner
+	// database and apply the usual steps.
+	if inner, existing, ok := unwrapObservedDB(db); ok {
+		if sameWriteObserver(existing, observer) {
+			return db, nil
+		}
+		db = inner
+	}
+	db, err = ProtectSneatDB(db)
+	if err != nil {
+		return nil, err
+	}
+	return observeSneatDB(db, observer), nil
 }
