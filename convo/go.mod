@@ -6,18 +6,18 @@ toolchain go1.27.5
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
-	github.com/sneat-co/sneat-go-core v0.94.2
+	github.com/sneat-co/sneat-go-core v0.94.4
 	github.com/sneat-co/sneat-go-core/convospec v0.1.3
 	github.com/strongo/random v0.0.3
 	github.com/strongo/validation v0.0.21
 )
 
 require (
-	github.com/RoaringBitmap/roaring/v2 v2.36.0 // indirect
+	github.com/RoaringBitmap/roaring/v2 v2.37.0 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/bits-and-blooms/bitset v1.29.0 // indirect
 	github.com/buger/jsonparser v1.1.2 // indirect
-	github.com/dal-go/dalgo v0.105.7 // indirect
+	github.com/dal-go/dalgo v0.105.8 // indirect
 	github.com/dal-go/record v0.1.6-0.20261201094123-a7001b3b931a // indirect
 	github.com/go-logr/logr v1.4.2 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
