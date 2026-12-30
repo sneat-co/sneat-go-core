@@ -2,6 +2,7 @@ package facade
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -22,12 +23,17 @@ import (
 // earlier items before returning an error. If a caller ignores that error and commits,
 // every key from the call that has an ID is reported. A key too many is harmless for
 // the observer; a missing committed key is not.
+//
+// A wrapper around an already-observed database can cause the same write to be
+// reported twice, so observers must tolerate duplicate notifications.
 type WriteObserver interface {
 	// BeforeCommit runs once per transaction attempt, after the caller's function
 	// succeeded and before the commit. keys are distinct copies of the keys written
 	// in this attempt, in first-written order. BeforeCommit may read through db with
-	// Get and queries, but must not start a transaction on db. Writes made through tx
-	// here join the same commit and are not observed again. An error aborts the transaction.
+	// Get and queries, must not start a transaction on db, and must not read through
+	// tx because Firestore refuses reads after writes. Writes made through tx here
+	// join the same commit, count toward the transaction's size limit, and are not
+	// observed again. An error aborts the transaction.
 	BeforeCommit(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error
 	// AfterCommit runs once after a successful commit with the keys of the committed attempt.
 	AfterCommit(ctx context.Context, keys []*record.Key)
@@ -53,13 +59,30 @@ func getSneatDBWriteObserver() WriteObserver {
 	return o
 }
 
-func observeSneatDB(db dal.DB) dal.DB {
-	observer := getSneatDBWriteObserver()
-	if observer == nil {
-		return db
+func unwrapObservedDB(db dal.DB) (dal.DB, WriteObserver, bool) {
+	switch v := db.(type) {
+	case *observedDB:
+		return v.DB, v.observer, true
+	case *observedWriteDB:
+		return v.DB, v.observer, true
+	default:
+		return db, nil, false
 	}
-	switch db.(type) {
-	case *observedDB, *observedWriteDB:
+}
+
+func sameWriteObserver(a, b WriteObserver) bool {
+	if b == nil {
+		return false
+	}
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+func observeSneatDB(db dal.DB, observer WriteObserver) dal.DB {
+	if observer == nil {
 		return db
 	}
 	base := &observedDB{DB: db, observer: observer}
@@ -72,8 +95,6 @@ func observeSneatDB(db dal.DB) dal.DB {
 type selectQueryExecutor interface {
 	Select(ctx context.Context, query dal.Query) (dal.Reader, error)
 }
-
-type enteringObservedTxKey struct{}
 
 // observedDB embeds dal.DB to preserve the sealed interface while intercepting
 // read-write transactions. Reads, queries, and readonly transactions pass through.
@@ -93,20 +114,8 @@ func (db *observedDB) Select(ctx context.Context, query dal.Query) (dal.Reader, 
 // RunReadwriteTransaction observes every write in each attempt and runs
 // BeforeCommit before commit and AfterCommit once after a successful commit.
 func (db *observedDB) RunReadwriteTransaction(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
-	// Skip double-observation when an already-observed DB sits behind an
-	// intermediate wrapper (e.g. ProtectSneatDB or a retrying layer). Using an
-	// immutable bool ensures retries of an intermediate layer still see true.
-	if entering, _ := ctx.Value(enteringObservedTxKey{}).(bool); entering {
-		return db.DB.RunReadwriteTransaction(ctx, f, options...)
-	}
-
-	callCtx := context.WithValue(ctx, enteringObservedTxKey{}, true)
-
 	var committedKeys []*record.Key
-	err := db.DB.RunReadwriteTransaction(callCtx, func(workerCtx context.Context, tx dal.ReadwriteTransaction) error {
-		// Shadow to false for the worker so separate transactions started from
-		// workerCtx are still observed.
-		workerCtx = context.WithValue(workerCtx, enteringObservedTxKey{}, false)
+	err := db.DB.RunReadwriteTransaction(ctx, func(workerCtx context.Context, tx dal.ReadwriteTransaction) error {
 		committedKeys = nil
 		obsTx := newObservedTx(tx)
 		if err := f(dal.NewContextWithTransaction(workerCtx, obsTx), obsTx); err != nil {

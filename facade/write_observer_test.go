@@ -1043,7 +1043,14 @@ func TestWriteObserver_ObserverWritesSameCommitAndNotObservedAgain(t *testing.T)
 			if err := tx.Set(ctx, record.NewRecordWithData(pendingKey1, map[string]any{"k": keys[0].String()})); err != nil {
 				return err
 			}
-			ctxTx, ok := dal.GetTransaction(ctx).(dal.ReadwriteTransaction)
+			gotTx := dal.GetTransaction(ctx)
+			if gotTx != tx {
+				return fmt.Errorf("dal.GetTransaction(ctx) = %T, want raw tx %T", gotTx, tx)
+			}
+			if _, isObserved := gotTx.(*observedTx); isObserved {
+				return errors.New("BeforeCommit ctx transaction must be the raw tx, not *observedTx")
+			}
+			ctxTx, ok := gotTx.(dal.ReadwriteTransaction)
 			if !ok {
 				return errors.New("BeforeCommit ctx missing ReadwriteTransaction")
 			}
@@ -1296,7 +1303,8 @@ func TestWriteObserver_ContextTransactionReadsSelectAndNestedUse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Re-wrapping an already-observed DB (including across ProtectSneatDB) must observe once.
+	// 3. Re-wrapping an already-observed Firestore DB via WithSneatDB returns it
+	//    as-is, observes once, and keeps the root-placement guard active.
 	obs.beforeCalls = nil
 	obs.afterCalls = nil
 	firestoreDB := firestoreWriteNamedDB{DB: raw, WriteSession: raw.(dal.WriteSession)}
@@ -1308,6 +1316,9 @@ func TestWriteObserver_ContextTransactionReadsSelectAndNestedUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if doubleWrapped != firstWrapped {
+		t.Fatalf("expected already-observed Firestore DB to be returned as-is: %T -> %T", firstWrapped, doubleWrapped)
+	}
 	if err := doubleWrapped.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
 		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "once"), map[string]any{"n": 1}))
 	}); err != nil {
@@ -1315,6 +1326,11 @@ func TestWriteObserver_ContextTransactionReadsSelectAndNestedUse(t *testing.T) {
 	}
 	if len(obs.beforeCalls) != 1 || len(obs.afterCalls) != 1 {
 		t.Fatalf("double-wrapped DB observed %d/%d times, want 1/1", len(obs.beforeCalls), len(obs.afterCalls))
+	}
+	if err := doubleWrapped.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("unapprovedRoot", "bad"), map[string]any{"n": 1}))
+	}); !errors.Is(err, access.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied on re-used observed Firestore DB, got %v", err)
 	}
 }
 
@@ -1450,131 +1466,237 @@ func TestWriteObserver_DoesNotRewrapObservedDB(t *testing.T) {
 	}
 }
 
-func TestWriteObserver_RetryingLayerBetweenTwoWrappers(t *testing.T) {
+func TestWriteObserver_SeparateTxFromNonTransactionalContextUnderFirestoreGuard(t *testing.T) {
 	ctx := context.Background()
-	raw := sneatmemdb.New()
-	sideRaw := sneatmemdb.New()
-	retryErr := errors.New("retryable commit failure")
-
-	obs := &spyObserver{
-		beforeHook: func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
-			noteKey := record.NewKeyWithID("pending", fmt.Sprintf("%v", keys[0].ID))
-			return tx.Set(ctx, record.NewRecordWithData(noteKey, map[string]any{"src": keys[0].String()}))
-		},
-	}
+	raw1 := sneatmemdb.New()
+	raw2 := sneatmemdb.New()
+	obs := &spyObserver{}
 	setTestObserver(t, obs)
 
-	// Fail the first commit so the retrying layer between the two wrappers retries.
-	commitAttempts := 0
-	failFirstCommit := &stubTxDB{
-		DB: raw,
-		runRW: func(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
-			return raw.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
-				if err := f(ctx, tx); err != nil {
-					return err
-				}
-				commitAttempts++
-				if commitAttempts == 1 {
-					return retryErr
-				}
-				return nil
-			}, options...)
+	// Emulate a backend that passes callCtx into access.SecureDB's callback without
+	// dalgo2memory's global nested-tx marker, so access.SecureDB stores callCtx as
+	// the non-transactional context (as happens on Firestore).
+	firestoreDB1 := firestoreWriteNamedDB{
+		DB: &stubTxDB{
+			DB: raw1,
+			runRW: func(callCtx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
+				return raw1.RunReadwriteTransaction(callCtx, func(_ context.Context, tx dal.ReadwriteTransaction) error {
+					return f(callCtx, tx)
+				}, options...)
+			},
 		},
+		WriteSession: raw1.(dal.WriteSession),
 	}
+	firestoreDB2 := firestoreWriteNamedDB{DB: raw2, WriteSession: raw2.(dal.WriteSession)}
 
-	innerObserved, err := GetSneatDB(WithSneatDB(ctx, failFirstCommit))
+	db1, err := GetSneatDB(WithSneatDB(ctx, firestoreDB1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// sideDB strips the outer dalgo2memory nested-tx marker while preserving
-	// facade's enteringObservedTxKey on txCtx when sideObserved checks it.
-	sideDB := &stubTxDB{
-		DB: sideRaw,
-		runRW: func(_ context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
-			return sideRaw.RunReadwriteTransaction(ctx, f, options...)
-		},
-	}
-	sideObserved, err := GetSneatDB(WithSneatDB(ctx, sideDB))
+	db2, err := GetSneatDB(WithSneatDB(ctx, firestoreDB2))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Retrying layer sits between innerObserved and outerObserved.
-	retryingLayer := &stubTxDB{
-		DB: innerObserved,
-		runRW: func(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
-			for {
-				err := innerObserved.RunReadwriteTransaction(ctx, f, options...)
-				if !errors.Is(err, retryErr) {
-					return err
-				}
-			}
-		},
-	}
-	outerObserved, err := GetSneatDB(WithSneatDB(ctx, retryingLayer))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	workerAttempt := 0
-	if err := outerObserved.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
-		workerAttempt++
-		if workerAttempt == 2 {
-			// A separate transaction started from txCtx must still be observed
-			// because workerCtx shadows enteringObservedTxKey to false.
-			if err := sideObserved.RunReadwriteTransaction(txCtx, func(sCtx context.Context, sTx dal.ReadwriteTransaction) error {
-				return sTx.Set(sCtx, record.NewRecordWithData(record.NewKeyWithID("other", "side"), map[string]any{"n": 1}))
-			}); err != nil {
-				return err
-			}
+	if err := db1.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		nonTxCtx := dal.GetNonTransactionalContext(txCtx)
+		if err := db2.RunReadwriteTransaction(nonTxCtx, func(otherCtx context.Context, otherTx dal.ReadwriteTransaction) error {
+			return otherTx.Set(otherCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "other"), map[string]any{"n": 1}))
+		}); err != nil {
+			return err
 		}
-		key := record.NewKeyWithID("items", fmt.Sprintf("attempt-%d", workerAttempt))
-		return tx.Set(txCtx, record.NewRecordWithData(key, map[string]any{"attempt": workerAttempt}))
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "primary"), map[string]any{"n": 2}))
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if workerAttempt != 2 {
-		t.Fatalf("expected 2 worker attempts, got %d", workerAttempt)
+	want := [][]string{
+		{"spaces/other"},
+		{"spaces/primary"},
 	}
-	// BeforeCommit runs for attempt-1 (rolled back), other/side (committed), and attempt-2 (committed).
-	wantBefore := [][]string{
-		{"items/attempt-1"},
-		{"other/side"},
-		{"items/attempt-2"},
+	if len(obs.beforeCalls) != len(want) {
+		t.Fatalf("BeforeCommit calls = %v, want %v", obs.beforeCalls, want)
 	}
-	if len(obs.beforeCalls) != len(wantBefore) {
-		t.Fatalf("BeforeCommit calls = %v, want %v", obs.beforeCalls, wantBefore)
+	if len(obs.afterCalls) != len(want) {
+		t.Fatalf("AfterCommit calls = %v, want %v", obs.afterCalls, want)
 	}
-	for i, want := range wantBefore {
-		if !slices.Equal(keyStrings(obs.beforeCalls[i]), want) {
-			t.Fatalf("BeforeCommit[%d] = %v, want %v", i, keyStrings(obs.beforeCalls[i]), want)
+	for i, w := range want {
+		if !slices.Equal(keyStrings(obs.beforeCalls[i]), w) {
+			t.Fatalf("BeforeCommit[%d] = %v, want %v", i, keyStrings(obs.beforeCalls[i]), w)
+		}
+		if !slices.Equal(keyStrings(obs.afterCalls[i]), w) {
+			t.Fatalf("AfterCommit[%d] = %v, want %v", i, keyStrings(obs.afterCalls[i]), w)
+		}
+	}
+}
+
+type funcObserver struct {
+	before func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error
+	after  func(ctx context.Context, keys []*record.Key)
+}
+
+func (f funcObserver) BeforeCommit(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
+	if f.before != nil {
+		return f.before(ctx, db, tx, keys)
+	}
+	return nil
+}
+
+func (f funcObserver) AfterCommit(ctx context.Context, keys []*record.Key) {
+	if f.after != nil {
+		f.after(ctx, keys)
+	}
+}
+
+func TestWriteObserver_ObserverChangedOrRemovedAfterFirstWrapping(t *testing.T) {
+	ctx := context.Background()
+	rawWS := sneatmemdb.New()
+	rawNonWS := sneatmemdb.New()
+	firestoreWS := firestoreWriteNamedDB{DB: rawWS, WriteSession: rawWS.(dal.WriteSession)}
+	firestoreNonWS := firestoreNamedDB{DB: &stubTxDB{DB: rawNonWS}}
+
+	obs1 := &spyObserver{}
+	setTestObserver(t, obs1)
+
+	firstWS, err := GetSneatDB(WithSneatDB(ctx, firestoreWS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstNonWS, err := GetSneatDB(WithSneatDB(ctx, firestoreNonWS))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertDenied := func(t *testing.T, db dal.DB) {
+		t.Helper()
+		err := db.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("unapprovedRoot", "bad"), map[string]any{"n": 1}))
+		})
+		if !errors.Is(err, access.ErrAccessDenied) {
+			t.Fatalf("expected ErrAccessDenied, got %v", err)
 		}
 	}
 
-	// Each committed attempt (other/side and attempt-2) is observed once, and observer writes (pending/*) never.
-	wantAfter := [][]string{
-		{"other/side"},
-		{"items/attempt-2"},
+	// Same observer: both *observedWriteDB and *observedDB are returned as-is and stay guarded.
+	reusedNonWS, err := GetSneatDB(WithSneatDB(ctx, firstNonWS))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(obs.afterCalls) != len(wantAfter) {
-		t.Fatalf("AfterCommit calls = %v, want %v", obs.afterCalls, wantAfter)
+	if reusedNonWS != firstNonWS {
+		t.Fatalf("expected already-observed non-WriteSession Firestore DB to be returned as-is: %T -> %T", firstNonWS, reusedNonWS)
 	}
-	for i, want := range wantAfter {
-		if !slices.Equal(keyStrings(obs.afterCalls[i]), want) {
-			t.Fatalf("AfterCommit[%d] = %v, want %v", i, keyStrings(obs.afterCalls[i]), want)
+	assertDenied(t, reusedNonWS)
+
+	// Change observer to another instance of the same type: obs2 observes once, obs1 does not.
+	obs2 := &spyObserver{}
+	SetSneatDBWriteObserver(obs2)
+
+	replacedWS, err := GetSneatDB(WithSneatDB(ctx, firstWS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacedNonWS, err := GetSneatDB(WithSneatDB(ctx, firstNonWS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replacedWS.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "obs2-ws"), map[string]any{"n": 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := replacedNonWS.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "obs2-nonws"), map[string]any{"n": 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(obs1.beforeCalls) != 0 || len(obs1.afterCalls) != 0 {
+		t.Fatalf("old observer should not be called after replacement: before=%v after=%v", obs1.beforeCalls, obs1.afterCalls)
+	}
+	wantObs2 := [][]string{{"spaces/obs2-ws"}, {"spaces/obs2-nonws"}}
+	if len(obs2.beforeCalls) != 2 || len(obs2.afterCalls) != 2 {
+		t.Fatalf("new observer calls = before:%v after:%v, want %v", obs2.beforeCalls, obs2.afterCalls, wantObs2)
+	}
+	for i, w := range wantObs2 {
+		if !slices.Equal(keyStrings(obs2.afterCalls[i]), w) {
+			t.Fatalf("obs2 AfterCommit[%d] = %v, want %v", i, keyStrings(obs2.afterCalls[i]), w)
 		}
 	}
+	assertDenied(t, replacedWS)
+	assertDenied(t, replacedNonWS)
 
-	// Observer's pending notes committed for attempt-2 and side, not for rolled-back attempt-1.
-	if exists, _ := raw.Exists(ctx, record.NewKeyWithID("pending", "attempt-1")); exists {
-		t.Fatal("rolled-back attempt-1 pending note should not exist")
+	// Uncomparable observer value (struct with func fields) must not panic when reused
+	// and must still observe once and stay guarded.
+	var funcAfter [][]string
+	uncompObs := funcObserver{
+		after: func(_ context.Context, keys []*record.Key) {
+			funcAfter = append(funcAfter, keyStrings(keys))
+		},
 	}
-	if exists, _ := raw.Exists(ctx, record.NewKeyWithID("pending", "attempt-2")); !exists {
-		t.Fatal("committed attempt-2 pending note missing")
+	SetSneatDBWriteObserver(uncompObs)
+
+	firstUncomp, err := GetSneatDB(WithSneatDB(ctx, firstWS))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if exists, _ := sideRaw.Exists(ctx, record.NewKeyWithID("pending", "side")); !exists {
-		t.Fatal("committed side pending note missing")
+	secondUncomp, err := GetSneatDB(WithSneatDB(ctx, firstUncomp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secondUncomp.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "uncomp"), map[string]any{"n": 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(funcAfter) != 1 || !slices.Equal(funcAfter[0], []string{"spaces/uncomp"}) {
+		t.Fatalf("uncomparable observer AfterCommit = %v, want [[spaces/uncomp]]", funcAfter)
+	}
+	assertDenied(t, secondUncomp)
+
+	// Remove observer: neither obs1 nor obs2 is called, and guard stays in place.
+	obs1.beforeCalls = nil
+	obs1.afterCalls = nil
+	obs2.beforeCalls = nil
+	obs2.afterCalls = nil
+	SetSneatDBWriteObserver(nil)
+
+	removedWS, err := GetSneatDB(WithSneatDB(ctx, firstWS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	removedNonWS, err := GetSneatDB(WithSneatDB(ctx, firstNonWS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := removedWS.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "no-obs-ws"), map[string]any{"n": 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := removedNonWS.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "no-obs-nonws"), map[string]any{"n": 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(obs1.beforeCalls) != 0 || len(obs1.afterCalls) != 0 || len(obs2.beforeCalls) != 0 || len(obs2.afterCalls) != 0 {
+		t.Fatalf("removed observer must not be called: obs1=%v/%v obs2=%v/%v", obs1.beforeCalls, obs1.afterCalls, obs2.beforeCalls, obs2.afterCalls)
+	}
+	assertDenied(t, removedWS)
+	assertDenied(t, removedNonWS)
+
+	// Non-Firestore DB unwraps back to the original raw handle when observer is removed.
+	rawPlain := sneatmemdb.New()
+	SetSneatDBWriteObserver(obs1)
+	wrappedPlain, err := GetSneatDB(WithSneatDB(ctx, rawPlain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetSneatDBWriteObserver(nil)
+	unwrappedPlain, err := GetSneatDB(WithSneatDB(ctx, wrappedPlain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unwrappedPlain != rawPlain {
+		t.Fatalf("expected unwrapped non-Firestore DB %T, got %T", rawPlain, unwrappedPlain)
 	}
 }
 
