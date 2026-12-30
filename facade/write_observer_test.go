@@ -1,0 +1,1233 @@
+package facade
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/dal-go/dalgo/access"
+	"github.com/dal-go/dalgo/dal"
+	"github.com/dal-go/record"
+	"github.com/dal-go/record/update"
+	"github.com/sneat-co/sneat-go-core/sneatmemdb"
+)
+
+type spyObserver struct {
+	mu          sync.Mutex
+	beforeCalls [][]*record.Key
+	afterCalls  [][]*record.Key
+	beforeHook  func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error
+	afterHook   func(ctx context.Context, keys []*record.Key)
+}
+
+func (s *spyObserver) BeforeCommit(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
+	s.mu.Lock()
+	s.beforeCalls = append(s.beforeCalls, slices.Clone(keys))
+	hook := s.beforeHook
+	s.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, db, tx, keys)
+	}
+	return nil
+}
+
+func (s *spyObserver) AfterCommit(ctx context.Context, keys []*record.Key) {
+	s.mu.Lock()
+	s.afterCalls = append(s.afterCalls, slices.Clone(keys))
+	hook := s.afterHook
+	s.mu.Unlock()
+	if hook != nil {
+		hook(ctx, keys)
+	}
+}
+
+func keyStrings(keys []*record.Key) []string {
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = k.String()
+	}
+	return out
+}
+
+func setTestObserver(t *testing.T, o WriteObserver) {
+	t.Helper()
+	SetSneatDBWriteObserver(o)
+	t.Cleanup(func() { SetSneatDBWriteObserver(nil) })
+}
+
+// stubTxDB wraps a dal.DB with a customizable RunReadwriteTransaction seam so
+// tests can inject retries, commit errors, or failing write methods cleanly.
+type stubTxDB struct {
+	dal.DB
+	runRW func(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error
+}
+
+func (s *stubTxDB) RunReadwriteTransaction(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
+	if s.runRW != nil {
+		return s.runRW(ctx, f, options...)
+	}
+	return s.DB.RunReadwriteTransaction(ctx, f, options...)
+}
+
+type failingWriteTx struct {
+	dal.ReadwriteTransaction
+	id         string
+	opts       dal.TransactionOptions
+	failMethod string
+	failErr    error
+}
+
+func (t *failingWriteTx) ID() string {
+	if t.id != "" {
+		return t.id
+	}
+	return t.ReadwriteTransaction.ID()
+}
+
+func (t *failingWriteTx) Options() dal.TransactionOptions {
+	if t.opts != nil {
+		return t.opts
+	}
+	return t.ReadwriteTransaction.Options()
+}
+
+func (t *failingWriteTx) Set(ctx context.Context, rec record.Record) error {
+	if t.failMethod == "Set" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.Set(ctx, rec)
+}
+
+func (t *failingWriteTx) SetMulti(ctx context.Context, records []record.Record) error {
+	if t.failMethod == "SetMulti" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.SetMulti(ctx, records)
+}
+
+func (t *failingWriteTx) Insert(ctx context.Context, rec record.Record, opts ...dal.InsertOption) error {
+	if t.failMethod == "Insert" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.Insert(ctx, rec, opts...)
+}
+
+func (t *failingWriteTx) InsertMulti(ctx context.Context, records []record.Record, opts ...dal.InsertOption) error {
+	if t.failMethod == "InsertMulti" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.InsertMulti(ctx, records, opts...)
+}
+
+func (t *failingWriteTx) Update(ctx context.Context, key *record.Key, updates []update.Update, preconditions ...dal.Precondition) error {
+	if t.failMethod == "Update" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.Update(ctx, key, updates, preconditions...)
+}
+
+func (t *failingWriteTx) UpdateRecord(ctx context.Context, rec record.Record, updates []update.Update, preconditions ...dal.Precondition) error {
+	if t.failMethod == "UpdateRecord" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.UpdateRecord(ctx, rec, updates, preconditions...)
+}
+
+func (t *failingWriteTx) UpdateMulti(ctx context.Context, keys []*record.Key, updates []update.Update, preconditions ...dal.Precondition) error {
+	if t.failMethod == "UpdateMulti" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.UpdateMulti(ctx, keys, updates, preconditions...)
+}
+
+func (t *failingWriteTx) Delete(ctx context.Context, key *record.Key) error {
+	if t.failMethod == "Delete" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.Delete(ctx, key)
+}
+
+func (t *failingWriteTx) DeleteMulti(ctx context.Context, keys []*record.Key) error {
+	if t.failMethod == "DeleteMulti" {
+		return t.failErr
+	}
+	return t.ReadwriteTransaction.DeleteMulti(ctx, keys)
+}
+
+type firestoreWriteNamedDB struct {
+	dal.DB
+	dal.WriteSession
+}
+
+func (firestoreWriteNamedDB) Adapter() dal.Adapter { return dal.NewAdapter("firestore", "test") }
+
+func TestWriteObserver_NoObserverReturnsUnwrappedDB(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+
+	SetSneatDBWriteObserver(nil)
+	got, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != raw {
+		t.Fatalf("expected unwrapped DB when no observer is set, got %T", got)
+	}
+
+	// Setting then clearing returns to unwrapped DB.
+	SetSneatDBWriteObserver(&spyObserver{})
+	wrapped, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrapped == raw {
+		t.Fatal("expected wrapped DB when observer is set")
+	}
+
+	SetSneatDBWriteObserver(nil)
+	got, err = GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != raw {
+		t.Fatalf("expected unwrapped DB after clearing observer, got %T", got)
+	}
+}
+
+func TestWriteObserver_EachWriteMethodInTransaction(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed records for Update, UpdateRecord, UpdateMulti, Delete, DeleteMulti.
+	seedKeys := []*record.Key{
+		record.NewKeyWithID("items", "u1"),
+		record.NewKeyWithID("items", "u2"),
+		record.NewKeyWithID("items", "um1"),
+		record.NewKeyWithID("items", "um2"),
+		record.NewKeyWithID("items", "d1"),
+		record.NewKeyWithID("items", "dm1"),
+		record.NewKeyWithID("items", "dm2"),
+	}
+	if err := raw.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		recs := make([]record.Record, len(seedKeys))
+		for i, k := range seedKeys {
+			recs[i] = record.NewRecordWithData(k, map[string]any{"n": 1})
+		}
+		return tx.SetMulti(ctx, recs)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		run  func(ctx context.Context, tx dal.ReadwriteTransaction) error
+		want []string
+	}{
+		{
+			name: "Set",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.Set(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "s1"), map[string]any{"n": 1}))
+			},
+			want: []string{"items/s1"},
+		},
+		{
+			name: "SetMulti",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.SetMulti(ctx, []record.Record{
+					record.NewRecordWithData(record.NewKeyWithID("items", "sm1"), map[string]any{"n": 1}),
+					record.NewRecordWithData(record.NewKeyWithID("items", "sm2"), map[string]any{"n": 2}),
+				})
+			},
+			want: []string{"items/sm1", "items/sm2"},
+		},
+		{
+			name: "Insert",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.Insert(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "i1"), map[string]any{"n": 1}))
+			},
+			want: []string{"items/i1"},
+		},
+		{
+			name: "InsertMulti",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.InsertMulti(ctx, []record.Record{
+					record.NewRecordWithData(record.NewKeyWithID("items", "im1"), map[string]any{"n": 1}),
+					record.NewRecordWithData(record.NewKeyWithID("items", "im2"), map[string]any{"n": 2}),
+				})
+			},
+			want: []string{"items/im1", "items/im2"},
+		},
+		{
+			name: "Update",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.Update(ctx, record.NewKeyWithID("items", "u1"), []update.Update{update.ByFieldName("n", 2)})
+			},
+			want: []string{"items/u1"},
+		},
+		{
+			name: "UpdateRecord",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				rec := record.NewRecordWithData(record.NewKeyWithID("items", "u2"), map[string]any{"n": 1})
+				return tx.UpdateRecord(ctx, rec, []update.Update{update.ByFieldName("n", 2)})
+			},
+			want: []string{"items/u2"},
+		},
+		{
+			name: "UpdateMulti",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.UpdateMulti(ctx, []*record.Key{
+					record.NewKeyWithID("items", "um1"),
+					record.NewKeyWithID("items", "um2"),
+				}, []update.Update{update.ByFieldName("n", 2)})
+			},
+			want: []string{"items/um1", "items/um2"},
+		},
+		{
+			name: "Delete",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.Delete(ctx, record.NewKeyWithID("items", "d1"))
+			},
+			want: []string{"items/d1"},
+		},
+		{
+			name: "DeleteMulti",
+			run: func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.DeleteMulti(ctx, []*record.Key{
+					record.NewKeyWithID("items", "dm1"),
+					record.NewKeyWithID("items", "dm2"),
+				})
+			},
+			want: []string{"items/dm1", "items/dm2"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs.beforeCalls = nil
+			obs.afterCalls = nil
+			if err := db.RunReadwriteTransaction(ctx, tc.run); err != nil {
+				t.Fatalf("%s failed: %v", tc.name, err)
+			}
+			if len(obs.beforeCalls) != 1 || !slices.Equal(keyStrings(obs.beforeCalls[0]), tc.want) {
+				t.Fatalf("%s BeforeCommit = %v, want [%v]", tc.name, obs.beforeCalls, tc.want)
+			}
+			if len(obs.afterCalls) != 1 || !slices.Equal(keyStrings(obs.afterCalls[0]), tc.want) {
+				t.Fatalf("%s AfterCommit = %v, want [%v]", tc.name, obs.afterCalls, tc.want)
+			}
+		})
+	}
+}
+
+func TestWriteObserver_DirectWriteSessionObservedInTransaction(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	pendingKey := record.NewKeyWithID("pending", "note")
+	obs := &spyObserver{
+		beforeHook: func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
+			return tx.Set(ctx, record.NewRecordWithData(pendingKey, map[string]any{"count": len(keys)}))
+		},
+	}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, ok := db.(dal.WriteSession)
+	if !ok {
+		t.Fatal("expected observed DB to preserve dal.WriteSession")
+	}
+
+	// Non-WriteSession DB must not gain dal.WriteSession.
+	nonWSDB, err := GetSneatDB(WithSneatDB(ctx, &stubTxDB{DB: raw}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nonWSDB.(dal.WriteSession); ok {
+		t.Fatal("non-WriteSession DB should not implement dal.WriteSession")
+	}
+
+	// Seed records for update/delete methods.
+	for _, id := range []string{"u1", "u2", "um1", "d1", "dm1"} {
+		if err := raw.(dal.WriteSession).Set(ctx, record.NewRecordWithData(record.NewKeyWithID("direct", id), map[string]any{"n": 1})); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		run  func() error
+		want []string
+	}{
+		{
+			name: "Set",
+			run: func() error {
+				return ws.Set(ctx, record.NewRecordWithData(record.NewKeyWithID("direct", "s1"), map[string]any{"n": 1}))
+			},
+			want: []string{"direct/s1"},
+		},
+		{
+			name: "SetMulti",
+			run: func() error {
+				return ws.SetMulti(ctx, []record.Record{
+					record.NewRecordWithData(record.NewKeyWithID("direct", "sm1"), map[string]any{"n": 1}),
+				})
+			},
+			want: []string{"direct/sm1"},
+		},
+		{
+			name: "Insert",
+			run: func() error {
+				return ws.Insert(ctx, record.NewRecordWithData(record.NewKeyWithID("direct", "i1"), map[string]any{"n": 1}))
+			},
+			want: []string{"direct/i1"},
+		},
+		{
+			name: "InsertMulti",
+			run: func() error {
+				return ws.InsertMulti(ctx, []record.Record{
+					record.NewRecordWithData(record.NewKeyWithID("direct", "im1"), map[string]any{"n": 1}),
+				})
+			},
+			want: []string{"direct/im1"},
+		},
+		{
+			name: "Update",
+			run: func() error {
+				return ws.Update(ctx, record.NewKeyWithID("direct", "u1"), []update.Update{update.ByFieldName("n", 2)})
+			},
+			want: []string{"direct/u1"},
+		},
+		{
+			name: "UpdateRecord",
+			run: func() error {
+				rec := record.NewRecordWithData(record.NewKeyWithID("direct", "u2"), map[string]any{"n": 1})
+				return ws.UpdateRecord(ctx, rec, []update.Update{update.ByFieldName("n", 2)})
+			},
+			want: []string{"direct/u2"},
+		},
+		{
+			name: "UpdateMulti",
+			run: func() error {
+				return ws.UpdateMulti(ctx, []*record.Key{record.NewKeyWithID("direct", "um1")}, []update.Update{update.ByFieldName("n", 2)})
+			},
+			want: []string{"direct/um1"},
+		},
+		{
+			name: "Delete",
+			run:  func() error { return ws.Delete(ctx, record.NewKeyWithID("direct", "d1")) },
+			want: []string{"direct/d1"},
+		},
+		{
+			name: "DeleteMulti",
+			run:  func() error { return ws.DeleteMulti(ctx, []*record.Key{record.NewKeyWithID("direct", "dm1")}) },
+			want: []string{"direct/dm1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs.beforeCalls = nil
+			obs.afterCalls = nil
+			if err := tc.run(); err != nil {
+				t.Fatalf("direct %s failed: %v", tc.name, err)
+			}
+			if len(obs.beforeCalls) != 1 || !slices.Equal(keyStrings(obs.beforeCalls[0]), tc.want) {
+				t.Fatalf("direct %s BeforeCommit = %v, want [%v]", tc.name, obs.beforeCalls, tc.want)
+			}
+			if len(obs.afterCalls) != 1 || !slices.Equal(keyStrings(obs.afterCalls[0]), tc.want) {
+				t.Fatalf("direct %s AfterCommit = %v, want [%v]", tc.name, obs.afterCalls, tc.want)
+			}
+		})
+	}
+
+	// Verify observer's write in BeforeCommit committed atomically.
+	exists, err := raw.Exists(ctx, pendingKey)
+	if err != nil || !exists {
+		t.Fatalf("expected observer write to commit atomically, exists=%v err=%v", exists, err)
+	}
+}
+
+func TestWriteObserver_GeneratedID(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec1 := record.NewRecordWithData(record.NewIncompleteKey("items", reflect.String, nil), map[string]any{"n": 1})
+	rec2 := record.NewRecordWithData(record.NewIncompleteKey("items", reflect.String, nil), map[string]any{"n": 2})
+	rec3 := record.NewRecordWithData(record.NewIncompleteKey("items", reflect.String, nil), map[string]any{"n": 3})
+
+	if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		if err := tx.Insert(ctx, rec1, dal.WithAdapterGeneratedID()); err != nil {
+			return err
+		}
+		return tx.InsertMulti(ctx, []record.Record{rec2, rec3}, dal.WithAdapterGeneratedID())
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, rec := range []record.Record{rec1, rec2, rec3} {
+		if rec.Key().ID == nil || rec.Key().ID == "" {
+			t.Fatalf("rec%d ID not generated", i+1)
+		}
+	}
+	want := []string{rec1.Key().String(), rec2.Key().String(), rec3.Key().String()}
+	if len(obs.beforeCalls) != 1 || !slices.Equal(keyStrings(obs.beforeCalls[0]), want) {
+		t.Fatalf("BeforeCommit = %v, want %v", obs.beforeCalls, want)
+	}
+	if len(obs.afterCalls) != 1 || !slices.Equal(keyStrings(obs.afterCalls[0]), want) {
+		t.Fatalf("AfterCommit = %v, want %v", obs.afterCalls, want)
+	}
+}
+
+func TestWriteObserver_DuplicatesPreserveFirstWrittenOrder(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := record.NewKeyWithID("spaces", "s1")
+	p2 := record.NewKeyWithID("spaces", "s2")
+	kA1 := record.NewKeyWithParentAndID(p1, "lists", "l1")
+	kA2 := record.NewKeyWithParentAndID(record.NewKeyWithID("spaces", "s1"), "lists", "l1") // distinct pointer, same path
+	kB := record.NewKeyWithParentAndID(p2, "lists", "l1")                                   // same leaf ID, different parent
+	kC := record.NewKeyWithID("items", "c")
+
+	if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		if err := tx.Set(ctx, record.NewRecordWithData(kA1, map[string]any{"v": 1})); err != nil {
+			return err
+		}
+		if err := tx.Set(ctx, record.NewRecordWithData(kB, map[string]any{"v": 1})); err != nil {
+			return err
+		}
+		if err := tx.Set(ctx, record.NewRecordWithData(kA2, map[string]any{"v": 2})); err != nil {
+			return err
+		}
+		if err := tx.Set(ctx, record.NewRecordWithData(kC, map[string]any{"v": 1})); err != nil {
+			return err
+		}
+		return tx.Delete(ctx, kA2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"spaces/s1/lists/l1", "spaces/s2/lists/l1", "items/c"}
+	if len(obs.beforeCalls) != 1 || !slices.Equal(keyStrings(obs.beforeCalls[0]), want) {
+		t.Fatalf("BeforeCommit = %v, want %v", keyStrings(obs.beforeCalls[0]), want)
+	}
+	if len(obs.afterCalls) != 1 || !slices.Equal(keyStrings(obs.afterCalls[0]), want) {
+		t.Fatalf("AfterCommit = %v, want %v", keyStrings(obs.afterCalls[0]), want)
+	}
+}
+
+func TestWriteObserver_FailedWritesAreNotReported(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	writeErr := errors.New("write failed")
+
+	methods := []struct {
+		name string
+		call func(ctx context.Context, tx dal.ReadwriteTransaction) error
+	}{
+		{"Set", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.Set(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "bad"), map[string]any{"n": 1}))
+		}},
+		{"SetMulti", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.SetMulti(ctx, []record.Record{record.NewRecordWithData(record.NewKeyWithID("items", "bad"), map[string]any{"n": 1})})
+		}},
+		{"Insert", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.Insert(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "bad"), map[string]any{"n": 1}))
+		}},
+		{"InsertMulti", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.InsertMulti(ctx, []record.Record{record.NewRecordWithData(record.NewKeyWithID("items", "bad"), map[string]any{"n": 1})})
+		}},
+		{"Update", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.Update(ctx, record.NewKeyWithID("items", "bad"), []update.Update{update.ByFieldName("n", 2)})
+		}},
+		{"UpdateRecord", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.UpdateRecord(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "bad"), map[string]any{"n": 1}), []update.Update{update.ByFieldName("n", 2)})
+		}},
+		{"UpdateMulti", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.UpdateMulti(ctx, []*record.Key{record.NewKeyWithID("items", "bad")}, []update.Update{update.ByFieldName("n", 2)})
+		}},
+		{"Delete", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.Delete(ctx, record.NewKeyWithID("items", "bad"))
+		}},
+		{"DeleteMulti", func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+			return tx.DeleteMulti(ctx, []*record.Key{record.NewKeyWithID("items", "bad")})
+		}},
+	}
+
+	for _, m := range methods {
+		t.Run(m.name, func(t *testing.T) {
+			obs := &spyObserver{}
+			setTestObserver(t, obs)
+
+			stub := &stubTxDB{
+				DB: raw,
+				runRW: func(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
+					return raw.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+						return f(ctx, &failingWriteTx{ReadwriteTransaction: tx, failMethod: m.name, failErr: writeErr})
+					}, options...)
+				},
+			}
+			db, err := GetSneatDB(WithSneatDB(ctx, stub))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Caller swallows the write error and commits: failed write must not be reported.
+			if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				if err := m.call(ctx, tx); !errors.Is(err, writeErr) {
+					t.Fatalf("expected %v, got %v", writeErr, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(obs.beforeCalls) != 0 || len(obs.afterCalls) != 0 {
+				t.Fatalf("failed %s was reported: before=%v after=%v", m.name, obs.beforeCalls, obs.afterCalls)
+			}
+		})
+	}
+}
+
+func TestWriteObserver_NoWritesCallsNeitherMethod(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		_, err := tx.Exists(ctx, record.NewKeyWithID("items", "missing"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(obs.beforeCalls) != 0 || len(obs.afterCalls) != 0 {
+		t.Fatalf("expected no observer calls for read-only tx, got before=%v after=%v", obs.beforeCalls, obs.afterCalls)
+	}
+}
+
+func TestWriteObserver_CallerErrorCallsNeitherMethod(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callerErr := errors.New("caller failed")
+	k := record.NewKeyWithID("items", "rolled-back")
+	err = db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		if err := tx.Set(ctx, record.NewRecordWithData(k, map[string]any{"n": 1})); err != nil {
+			return err
+		}
+		return callerErr
+	})
+	if !errors.Is(err, callerErr) {
+		t.Fatalf("expected %v, got %v", callerErr, err)
+	}
+	if len(obs.beforeCalls) != 0 || len(obs.afterCalls) != 0 {
+		t.Fatalf("expected no observer calls on caller error, got before=%v after=%v", obs.beforeCalls, obs.afterCalls)
+	}
+	if exists, _ := raw.Exists(ctx, k); exists {
+		t.Fatal("write should have been rolled back")
+	}
+}
+
+func TestWriteObserver_RetryStartsWithEmptyList(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	// Seed a key to trigger a real deterministic optimistic-concurrency conflict
+	// on attempt 1 in sneatmemdb without sleeps.
+	sharedKey := record.NewKeyWithID("items", "shared")
+	if err := raw.(dal.WriteSession).Set(ctx, record.NewRecordWithData(sharedKey, map[string]any{"v": 0})); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	if err := db.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		attempts++
+		var data map[string]any
+		if err := tx.Get(txCtx, record.NewRecordWithData(sharedKey, &data)); err != nil {
+			return err
+		}
+		if attempts == 1 {
+			// Advance sharedKey outside the transaction so commit conflicts and retries.
+			if err := raw.(dal.WriteSession).Set(ctx, record.NewRecordWithData(sharedKey, map[string]any{"v": 1})); err != nil {
+				return err
+			}
+			return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("items", "attempt-1"), map[string]any{"n": 1}))
+		}
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("items", "attempt-2"), map[string]any{"n": 2}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
+	}
+	if len(obs.beforeCalls) != 2 {
+		t.Fatalf("expected 2 BeforeCommit calls, got %d: %v", len(obs.beforeCalls), obs.beforeCalls)
+	}
+	if !slices.Equal(keyStrings(obs.beforeCalls[0]), []string{"items/attempt-1"}) {
+		t.Fatalf("attempt 1 BeforeCommit = %v", keyStrings(obs.beforeCalls[0]))
+	}
+	if !slices.Equal(keyStrings(obs.beforeCalls[1]), []string{"items/attempt-2"}) {
+		t.Fatalf("attempt 2 BeforeCommit = %v (must not include attempt 1 keys)", keyStrings(obs.beforeCalls[1]))
+	}
+	if len(obs.afterCalls) != 1 || !slices.Equal(keyStrings(obs.afterCalls[0]), []string{"items/attempt-2"}) {
+		t.Fatalf("AfterCommit = %v, want [[items/attempt-2]]", obs.afterCalls)
+	}
+	if exists, _ := raw.Exists(ctx, record.NewKeyWithID("items", "attempt-1")); exists {
+		t.Fatal("aborted attempt-1 key should not exist")
+	}
+	if exists, _ := raw.Exists(ctx, record.NewKeyWithID("items", "attempt-2")); !exists {
+		t.Fatal("committed attempt-2 key should exist")
+	}
+
+	// Retry where attempt 1 wrote a key and attempt 2 makes no writes:
+	// AfterCommit must not fire with stale keys from attempt 1.
+	obs.beforeCalls = nil
+	obs.afterCalls = nil
+	attempts = 0
+	if err := db.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		attempts++
+		var data map[string]any
+		if err := tx.Get(txCtx, record.NewRecordWithData(sharedKey, &data)); err != nil {
+			return err
+		}
+		if attempts == 1 {
+			if err := raw.(dal.WriteSession).Set(ctx, record.NewRecordWithData(sharedKey, map[string]any{"v": 2})); err != nil {
+				return err
+			}
+			return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("items", "stale-1"), map[string]any{"n": 1}))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(obs.beforeCalls) != 1 || len(obs.afterCalls) != 0 {
+		t.Fatalf("expected 1 BeforeCommit and 0 AfterCommit, got before=%v after=%v", obs.beforeCalls, obs.afterCalls)
+	}
+}
+
+func TestWriteObserver_ObserverErrorAbortsAndSkipsAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obsErr := errors.New("observer rejected")
+	userKey := record.NewKeyWithID("items", "u1")
+	obsKey := record.NewKeyWithID("pending", "p1")
+
+	obs := &spyObserver{
+		beforeHook: func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
+			if err := tx.Set(ctx, record.NewRecordWithData(obsKey, map[string]any{"n": 1})); err != nil {
+				return err
+			}
+			return obsErr
+		},
+	}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(userKey, map[string]any{"n": 1}))
+	})
+	if !errors.Is(err, obsErr) {
+		t.Fatalf("expected %v, got %v", obsErr, err)
+	}
+	if len(obs.beforeCalls) != 1 {
+		t.Fatalf("expected 1 BeforeCommit call, got %d", len(obs.beforeCalls))
+	}
+	if len(obs.afterCalls) != 0 {
+		t.Fatalf("AfterCommit must not be called on observer error, got %v", obs.afterCalls)
+	}
+	if exists, _ := raw.Exists(ctx, userKey); exists {
+		t.Fatal("user write was committed despite observer error")
+	}
+	if exists, _ := raw.Exists(ctx, obsKey); exists {
+		t.Fatal("observer write was committed despite observer error")
+	}
+}
+
+func TestWriteObserver_CommitErrorSkipsAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	commitErr := errors.New("commit failed")
+	stub := &stubTxDB{
+		DB: raw,
+		runRW: func(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
+			return raw.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				if err := f(ctx, tx); err != nil {
+					return err
+				}
+				return commitErr
+			}, options...)
+		},
+	}
+
+	db, err := GetSneatDB(WithSneatDB(ctx, stub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "k1"), map[string]any{"n": 1}))
+	})
+	if !errors.Is(err, commitErr) {
+		t.Fatalf("expected %v, got %v", commitErr, err)
+	}
+	if len(obs.beforeCalls) != 1 {
+		t.Fatalf("expected 1 BeforeCommit call, got %d", len(obs.beforeCalls))
+	}
+	if len(obs.afterCalls) != 0 {
+		t.Fatalf("AfterCommit must not be called on commit error, got %v", obs.afterCalls)
+	}
+}
+
+func TestWriteObserver_ObserverWritesSameCommitAndNotObservedAgain(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+
+	// Pre-populate a config record so BeforeCommit proves db reads work outside the transaction
+	// even after the caller has already written to tx (which would fail on tx under FirestoreProfile).
+	cfgKey := record.NewKeyWithID("spaces", "s1")
+	if err := raw.(dal.WriteSession).Set(ctx, record.NewRecordWithData(cfgKey, map[string]any{"connected": true})); err != nil {
+		t.Fatal(err)
+	}
+
+	userKey := record.NewKeyWithID("items", "milk")
+	pendingKey1 := record.NewKeyWithID("pending", "p1")
+	pendingKey2 := record.NewKeyWithID("pending", "p2")
+	var readConnected bool
+
+	obs := &spyObserver{
+		beforeHook: func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
+			// Read outside the transaction via db.
+			var cfg map[string]any
+			if err := db.Get(ctx, record.NewRecordWithData(cfgKey, &cfg)); err != nil {
+				return fmt.Errorf("db.Get in BeforeCommit failed: %w", err)
+			}
+			readConnected, _ = cfg["connected"].(bool)
+
+			// Write directly through tx and through the tx stored in ctx.
+			if err := tx.Set(ctx, record.NewRecordWithData(pendingKey1, map[string]any{"k": keys[0].String()})); err != nil {
+				return err
+			}
+			ctxTx, ok := dal.GetTransaction(ctx).(dal.ReadwriteTransaction)
+			if !ok {
+				return errors.New("BeforeCommit ctx missing ReadwriteTransaction")
+			}
+			if err := ctxTx.Set(ctx, record.NewRecordWithData(pendingKey2, map[string]any{"k": keys[0].String()})); err != nil {
+				return err
+			}
+			// Mutating the slice passed to BeforeCommit must not corrupt AfterCommit's keys.
+			keys[0] = record.NewKeyWithID("mutated", "x")
+			return nil
+		},
+	}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(userKey, map[string]any{"title": "Milk"}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !readConnected {
+		t.Fatal("BeforeCommit did not read connected=true from db")
+	}
+	for _, k := range []*record.Key{userKey, pendingKey1, pendingKey2} {
+		if exists, err := raw.Exists(ctx, k); err != nil || !exists {
+			t.Fatalf("expected %s to exist in same commit, exists=%v err=%v", k, exists, err)
+		}
+	}
+	if len(obs.beforeCalls) != 1 || !slices.Equal(keyStrings(obs.beforeCalls[0]), []string{"items/milk"}) {
+		t.Fatalf("BeforeCommit calls = %v, want [[items/milk]]", obs.beforeCalls)
+	}
+	if len(obs.afterCalls) != 1 || !slices.Equal(keyStrings(obs.afterCalls[0]), []string{"items/milk"}) {
+		t.Fatalf("AfterCommit calls = %v, want [[items/milk]]", obs.afterCalls)
+	}
+}
+
+func TestWriteObserver_DefaultAndContextProviders(t *testing.T) {
+	ctx := context.Background()
+	defaultSneatDBProviderMu.RLock()
+	prevProvider := defaultSneatDBProvider
+	defaultSneatDBProviderMu.RUnlock()
+	t.Cleanup(func() { SetDefaultSneatDBProvider(prevProvider) })
+
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	defaultRaw := sneatmemdb.New()
+	SetDefaultSneatDBProvider(func(context.Context) (dal.DB, error) { return defaultRaw, nil })
+
+	dbDefault, err := GetSneatDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbDefault.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "default"), map[string]any{"n": 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctxRaw := sneatmemdb.New()
+	dbCtx, err := GetSneatDB(WithSneatDBProvider(ctx, func(context.Context) (dal.DB, error) { return ctxRaw, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbCtx.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(record.NewKeyWithID("items", "ctx"), map[string]any{"n": 2}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(obs.afterCalls) != 2 {
+		t.Fatalf("expected 2 AfterCommit calls, got %d", len(obs.afterCalls))
+	}
+	if !slices.Equal(keyStrings(obs.afterCalls[0]), []string{"items/default"}) {
+		t.Fatalf("default provider keys = %v", obs.afterCalls[0])
+	}
+	if !slices.Equal(keyStrings(obs.afterCalls[1]), []string{"items/ctx"}) {
+		t.Fatalf("context provider keys = %v", obs.afterCalls[1])
+	}
+}
+
+func TestWriteObserver_FirestoreGuardStillRefusesUnapprovedRoot(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	firestoreDB := firestoreWriteNamedDB{DB: raw, WriteSession: raw.(dal.WriteSession)}
+	db, err := GetSneatDB(WithSneatDB(ctx, firestoreDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badRec := record.NewRecordWithData(record.NewKeyWithID("unapprovedRoot", "bad"), map[string]any{"n": 1})
+	err = db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, badRec)
+	})
+	if !errors.Is(err, access.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied via tx, got %v", err)
+	}
+	if err := db.(dal.WriteSession).Set(ctx, badRec); !errors.Is(err, access.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied via WriteSession, got %v", err)
+	}
+	if len(obs.beforeCalls) != 0 || len(obs.afterCalls) != 0 {
+		t.Fatalf("denied writes must not trigger observer, before=%v after=%v", obs.beforeCalls, obs.afterCalls)
+	}
+
+	// Approved write succeeds and is observed.
+	goodKey := record.NewKeyWithID("spaces", "s1")
+	if err := db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(goodKey, map[string]any{"title": "Family"}))
+	}); err != nil {
+		t.Fatalf("approved write failed: %v", err)
+	}
+	if len(obs.afterCalls) != 1 || !slices.Equal(keyStrings(obs.afterCalls[0]), []string{"spaces/s1"}) {
+		t.Fatalf("approved write not observed: %v", obs.afterCalls)
+	}
+
+	// Observer writing to an unapproved root inside BeforeCommit is also refused.
+	obs.beforeCalls = nil
+	obs.afterCalls = nil
+	obs.beforeHook = func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
+		return tx.Set(ctx, badRec)
+	}
+	err = db.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(ctx, record.NewRecordWithData(record.NewKeyWithID("spaces", "s2"), map[string]any{"title": "Personal"}))
+	})
+	if !errors.Is(err, access.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied for observer unapproved write, got %v", err)
+	}
+	if len(obs.afterCalls) != 0 {
+		t.Fatalf("AfterCommit must not run when observer write is denied: %v", obs.afterCalls)
+	}
+}
+
+func TestWriteObserver_ContextTransactionReadsSelectAndNestedUse(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+	setTestObserver(t, obs)
+
+	// Seed one record to exercise reads, queries, and Select.
+	seedKey := record.NewKeyWithID("spaces", "s1")
+	if err := raw.(dal.WriteSession).Set(ctx, record.NewRecordWithData(seedKey, map[string]any{"title": "Family"})); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Optional Select on DB and tx (both when underlying implements Select and when it does not).
+	dbWithSelect, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := dal.From(dal.NewRootCollectionRef("spaces", "")).NewQuery().SelectKeysOnly(reflect.String)
+	type selector interface {
+		Select(context.Context, dal.Query) (dal.Reader, error)
+	}
+	if r, err := dbWithSelect.(selector).Select(ctx, q); err != nil {
+		t.Fatalf("dbWithSelect.Select failed: %v", err)
+	} else {
+		_ = r.Close()
+	}
+
+	// A DB that embeds dal.DB (interface) does not implement Select -> fallback to ExecuteQueryToRecordsReader.
+	dbWithoutSelect, err := GetSneatDB(WithSneatDB(ctx, &stubTxDB{
+		DB: raw,
+		runRW: func(ctx context.Context, f dal.RWTxWorker, options ...dal.TransactionOption) error {
+			return raw.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return f(ctx, &failingWriteTx{ReadwriteTransaction: tx, id: "tx-42", opts: dal.NewTransactionOptions(options...)})
+			}, options...)
+		},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := dbWithoutSelect.(selector).Select(ctx, q); err != nil {
+		t.Fatalf("dbWithoutSelect.Select fallback failed: %v", err)
+	} else {
+		_ = r.Close()
+	}
+
+	// Reads & readonly tx pass through unchanged without calling observer.
+	if exists, err := dbWithSelect.Exists(ctx, seedKey); err != nil || !exists {
+		t.Fatalf("db.Exists failed: exists=%v err=%v", exists, err)
+	}
+	if err := dbWithSelect.RunReadonlyTransaction(ctx, func(ctx context.Context, tx dal.ReadTransaction) error {
+		_, err := tx.Exists(ctx, seedKey)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(obs.beforeCalls) != 0 || len(obs.afterCalls) != 0 {
+		t.Fatalf("reads should not trigger observer: before=%v after=%v", obs.beforeCalls, obs.afterCalls)
+	}
+
+	// 2. Transaction in context, ID(), Options(), tx.Select (with and without underlying Select),
+	//    nested transaction rejection, and independent nested transaction.
+	if err := dbWithSelect.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		if dal.GetTransaction(txCtx) != tx {
+			t.Fatal("dal.GetTransaction(txCtx) did not return observed tx")
+		}
+		if r, err := tx.(selector).Select(txCtx, q); err != nil {
+			return err
+		} else {
+			_ = r.Close()
+		}
+		// Nested tx on txCtx must still be rejected by the underlying DB.
+		if err := dbWithSelect.RunReadwriteTransaction(txCtx, func(context.Context, dal.ReadwriteTransaction) error {
+			return nil
+		}); !errors.Is(err, sneatmemdb.ErrNestedTransaction) {
+			t.Fatalf("expected ErrNestedTransaction, got %v", err)
+		}
+		// Independent transaction on non-transactional ctx is observed independently.
+		if err := dbWithSelect.RunReadwriteTransaction(ctx, func(innerCtx context.Context, innerTx dal.ReadwriteTransaction) error {
+			return innerTx.Set(innerCtx, record.NewRecordWithData(record.NewKeyWithID("other", "independent"), map[string]any{"n": 1}))
+		}); err != nil {
+			return err
+		}
+		// Write via dal.GetTransaction(txCtx) must be observed.
+		ctxTx := dal.GetTransaction(txCtx).(dal.ReadwriteTransaction)
+		return ctxTx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "from-ctx"), map[string]any{"n": 2}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(obs.afterCalls) != 2 {
+		t.Fatalf("expected 2 AfterCommit calls (independent + outer), got %v", obs.afterCalls)
+	}
+	if !slices.Equal(keyStrings(obs.afterCalls[0]), []string{"other/independent"}) ||
+		!slices.Equal(keyStrings(obs.afterCalls[1]), []string{"spaces/from-ctx"}) {
+		t.Fatalf("unexpected independent/outer keys: %v", obs.afterCalls)
+	}
+
+	// tx.ID(), tx.Options(), and tx.Select fallback when underlying tx lacks Select.
+	if err := dbWithoutSelect.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		if tx.ID() != "tx-42" {
+			t.Fatalf("tx.ID() = %q, want tx-42", tx.ID())
+		}
+		if tx.Options().Message() != "hello" {
+			t.Fatalf("tx.Options().Message() = %q, want hello", tx.Options().Message())
+		}
+		if r, err := tx.(selector).Select(txCtx, q); err != nil {
+			return err
+		} else {
+			_ = r.Close()
+		}
+		return nil
+	}, dal.TxWithMessage("hello")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Re-wrapping an already-observed DB (including across ProtectSneatDB) must observe once.
+	obs.beforeCalls = nil
+	obs.afterCalls = nil
+	firestoreDB := firestoreWriteNamedDB{DB: raw, WriteSession: raw.(dal.WriteSession)}
+	firstWrapped, err := GetSneatDB(WithSneatDB(ctx, firestoreDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doubleWrapped, err := GetSneatDB(WithSneatDB(ctx, firstWrapped))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := doubleWrapped.RunReadwriteTransaction(ctx, func(txCtx context.Context, tx dal.ReadwriteTransaction) error {
+		return tx.Set(txCtx, record.NewRecordWithData(record.NewKeyWithID("spaces", "once"), map[string]any{"n": 1}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(obs.beforeCalls) != 1 || len(obs.afterCalls) != 1 {
+		t.Fatalf("double-wrapped DB observed %d/%d times, want 1/1", len(obs.beforeCalls), len(obs.afterCalls))
+	}
+}
+
+func TestWriteObserver_ConcurrentTransactionsUnderRace(t *testing.T) {
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+
+	var (
+		mu       sync.Mutex
+		seenKeys = make(map[string]int)
+	)
+	obs := &spyObserver{
+		beforeHook: func(ctx context.Context, db dal.DB, tx dal.ReadwriteTransaction, keys []*record.Key) error {
+			if len(keys) != 1 {
+				return fmt.Errorf("expected 1 key, got %d", len(keys))
+			}
+			noteKey := record.NewKeyWithID("pending", fmt.Sprintf("%v", keys[0].ID))
+			return tx.Set(ctx, record.NewRecordWithData(noteKey, map[string]any{"src": keys[0].String()}))
+		},
+		afterHook: func(ctx context.Context, keys []*record.Key) {
+			mu.Lock()
+			for _, k := range keys {
+				seenKeys[k.String()]++
+			}
+			mu.Unlock()
+		},
+	}
+	setTestObserver(t, obs)
+
+	db, err := GetSneatDB(WithSneatDB(ctx, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			// Exercise concurrent GetSneatDB reads alongside transactions.
+			localDB, err := GetSneatDB(WithSneatDB(ctx, raw))
+			if err != nil {
+				errs <- err
+				return
+			}
+			key := record.NewKeyWithID("items", fmt.Sprintf("w-%d", id))
+			target := db
+			if id%2 == 1 {
+				target = localDB
+			}
+			if err := target.RunReadwriteTransaction(ctx, func(ctx context.Context, tx dal.ReadwriteTransaction) error {
+				return tx.Set(ctx, record.NewRecordWithData(key, map[string]any{"worker": id}))
+			}); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent tx failed: %v", err)
+	}
+
+	if len(seenKeys) != workers {
+		t.Fatalf("expected %d distinct observed keys, got %d", workers, len(seenKeys))
+	}
+	for i := range workers {
+		k := fmt.Sprintf("items/w-%d", i)
+		if seenKeys[k] != 1 {
+			t.Fatalf("key %s observed %d times, want 1", k, seenKeys[k])
+		}
+		exists, err := raw.Exists(ctx, record.NewKeyWithID("pending", fmt.Sprintf("w-%d", i)))
+		if err != nil || !exists {
+			t.Fatalf("pending note for %s missing: exists=%v err=%v", k, exists, err)
+		}
+	}
+}
+
+func TestWriteObserver_ConcurrentSetAndGetUnderRace(t *testing.T) {
+	t.Cleanup(func() { SetSneatDBWriteObserver(nil) })
+	ctx := context.Background()
+	raw := sneatmemdb.New()
+	obs := &spyObserver{}
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			if id%2 == 0 {
+				SetSneatDBWriteObserver(obs)
+			} else {
+				SetSneatDBWriteObserver(nil)
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			_, _ = GetSneatDB(WithSneatDB(ctx, raw))
+		}()
+	}
+	wg.Wait()
+}
