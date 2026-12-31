@@ -93,9 +93,17 @@ func TestTimezone_Validate(t *testing.T) {
 		}
 	})
 
+	t.Run("iana_with_two_slashes_should_pass", func(t *testing.T) {
+		for _, name := range []string{"America/Argentina/Buenos_Aires", "America/Indiana/Indianapolis"} {
+			if err := (&Timezone{Iana: name}).Validate(); err != nil {
+				t.Fatalf("Expected nil error for %s, got: %v", name, err)
+			}
+		}
+	})
+
 	t.Run("iana_with_multiple_slashes_should_fail", func(t *testing.T) {
 		v := Timezone{
-			Iana:          "America/North/New_York", // Two slashes
+			Iana:          "America/North/New/York", // Three slashes
 			OffsetMinutes: 0,
 		}
 		if err := v.Validate(); err == nil {

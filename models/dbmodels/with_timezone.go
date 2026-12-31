@@ -61,8 +61,9 @@ func (v *Timezone) Validate() error {
 		default:
 			return validation.NewErrBadRecordFieldValue("iana", "should be UTC or GMT or have / separator")
 		}
-	} else if slashes := strings.Count(v.Iana, "/"); slashes > 1 {
-		return validation.NewErrBadRecordFieldValue("iana", fmt.Sprintf("should be at most 1 '/' separator, got %d", slashes))
+	} else if slashes := strings.Count(v.Iana, "/"); slashes > 2 {
+		// Some zones have two, for example America/Argentina/Buenos_Aires.
+		return validation.NewErrBadRecordFieldValue("iana", fmt.Sprintf("should be at most 2 '/' separators, got %d", slashes))
 	}
 	if v.OffsetMinutes%15 != 0 {
 		return validation.NewErrBadRecordFieldValue("offsetMinutes",
